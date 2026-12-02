@@ -1253,6 +1253,64 @@ def save_single_umaps(g, cols, prefix, title_prefix=""):
         fig.savefig(f"{prefix}_{col}.png", dpi=150, bbox_inches="tight"); plt.close(fig)
 
 
+GLOBAL_FROM_LEVEL2 = {"B cell": "B", "Plasma cell": "Plasma", "Plasmablast": "Plasma",
+                      "Fibroblast": "Fibroblast", "Myofibroblast": "Fibroblast",
+                      "Pericyte": "Pericyte/SMC", "Smooth muscle cell": "Pericyte/SMC"}
+GLOBAL_SPLIT = {"B/Plasma", "Stromal"}            # lineages split into finer global labels
+GLOBAL_COLORS = {"Epithelial": "#2ca02c", "T/NK": "#e377c2", "B": "#1f77b4", "Plasma": "#9edae5",
+                 "Myeloid": "#9467bd", "Fibroblast": "#8c564b", "Pericyte/SMC": "#c49c94",
+                 "Endothelial": "#ff7f0e", "Glia": "#d62728"}
+
+
+def mode_global_labels(args):
+    """Global label = integrated lineage, with B/Plasma split into B and Plasma and Stromal split into
+    Fibroblast and Pericyte/SMC. Labelled cells use their original level-2 label; unresolved cells (and generic
+    'Stromal cell') take the majority finer label of the labelled cells of the same lineage in their cluster.
+    Also flags the low-quality cluster(s) and the endothelial-pericyte doublet candidates."""
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    d = pd.read_csv(args.cells, index_col=0, low_memory=False)
+    d["cluster"] = d["cluster"].astype(str)
+    lin = d["integrated_lineage"].astype(str)
+    fine = d["atlas_level2"].map(GLOBAL_FROM_LEVEL2)
+    fine = fine.where(lin.isin(GLOBAL_SPLIT) & (d.annotation_rule == "original label"))
+    d["global_label"] = np.where(lin.isin(GLOBAL_SPLIT), fine, lin)
+    d["global_label_rule"] = np.where(lin.isin(GLOBAL_SPLIT) & fine.notna(), "original level-2 label", "lineage")
+    known = d[lin.isin(GLOBAL_SPLIT) & fine.notna()]
+    maj = known.groupby(["cluster", "integrated_lineage"]).global_label.agg(lambda v: v.value_counts().index[0])
+    lin_default = known.groupby("integrated_lineage").global_label.agg(lambda v: v.value_counts().index[0])
+    todo = lin.isin(GLOBAL_SPLIT) & d.global_label.isna()
+    keys = list(zip(d.loc[todo, "cluster"], lin[todo]))
+    d.loc[todo, "global_label"] = [maj.get(k, lin_default.get(k[1], k[1])) for k in keys]
+    d.loc[todo, "global_label_rule"] = "cluster majority (unresolved or generic label)"
+    # quality flags (not removed here)
+    d["qc_flag"] = ""
+    d.loc[d.cluster.isin(args.low_quality_clusters), "qc_flag"] = "low-quality cluster"
+    endo_cl = d.loc[lin == "Endothelial", "cluster"].value_counts().index[0]
+    dbl = (d.cluster == endo_cl) & (d.global_label == "Pericyte/SMC")
+    d.loc[dbl, "qc_flag"] = "possible endothelial-pericyte doublet"
+    d.to_csv(out / "cells_global_labels.csv.gz")
+    order = [k for k in GLOBAL_COLORS if k in set(d.global_label)]
+    tab = pd.crosstab(d.global_label, d.qc_flag.replace("", "ok")).reindex(order)
+    tab.insert(0, "n_cells", d.global_label.value_counts().reindex(order))
+    tab.to_csv(out / "global_label_counts.csv")
+    pd.crosstab(d.global_label, d.global_label_rule).reindex(order).to_csv(out / "global_label_rules.csv")
+    # UMAPs: global label, and the same with flagged cells highlighted
+    g = ad.AnnData(obs=pd.DataFrame({"global_label": pd.Categorical(d.global_label, categories=order),
+                                     "qc_flag": pd.Categorical(d.qc_flag.replace("", "ok"))}, index=d.index),
+                   obsm={"X_umap": d[["UMAP1", "UMAP2"]].to_numpy()})
+    g.uns["global_label_colors"] = [GLOBAL_COLORS[k] for k in order]
+    flag_cols = {"ok": "#e0e0e0", "low-quality cluster": "#d62728", "possible endothelial-pericyte doublet": "#1f77b4"}
+    g.uns["qc_flag_colors"] = [flag_cols.get(k, "#999999") for k in g.obs.qc_flag.cat.categories]
+    size = max(120000 / g.n_obs, 0.5)
+    for col, fname, title in [("global_label", "umap_global_label.png", "Global label"),
+                              ("qc_flag", "umap_qc_flags.png", "Cells flagged for removal / checking")]:
+        fig, ax = plt.subplots(figsize=(8, 6.5))
+        sc.pl.umap(g, color=col, ax=ax, show=False, frameon=False, size=size, legend_loc="right margin",
+                   legend_fontsize=9, title=title)
+        fig.savefig(out / fname, dpi=150, bbox_inches="tight"); plt.close(fig)
+    log("Done. Results in", out)
+
+
 def mode_replot_atlas(args):
     """Redraw the atlas Harmony before/after figure from the saved cells_<run>.csv.gz (no recomputation)."""
     d, out = Path(args.dir), Path(args.out or args.dir)
@@ -1630,6 +1688,11 @@ def main():
     mu.add_argument("--out", required=True); mu.add_argument("--cells", required=True)
     mu.add_argument("--metadata", required=True, help="IBD_Sample_Metadata_Master_*.csv (one row per sample_uid)")
 
+    gl = sub.add_parser("global_labels", help="global label: lineages with B / Plasma and Fibroblast / Pericyte-SMC split")
+    gl.add_argument("--out", required=True)
+    gl.add_argument("--cells", required=True, help="annotate/cells_annotated.csv.gz")
+    gl.add_argument("--low-quality-clusters", nargs="*", default=["3"])
+
     ra = sub.add_parser("replot_atlas", help="redraw atlas before/after figures from saved cells_*.csv.gz")
     ra.add_argument("--dir", required=True); ra.add_argument("--out", default="")
     ra.add_argument("--label", default="atlas_lineage")
@@ -1680,7 +1743,7 @@ def main():
 
     args = p.parse_args()
     np.random.seed(SEED)
-    {"reproduce": mode_reproduce, "replot": mode_replot, "umap_tune": mode_umap_tune, "markers": mode_markers, "replot_atlas": mode_replot_atlas, "glia_check": mode_glia_check, "label_map": mode_label_map, "annotate": mode_annotate, "stromal_check": mode_stromal_check, "lowq_check": mode_lowq_check, "meta_umap": mode_meta_umap, "genes": mode_genes, "atlas": mode_atlas,
+    {"reproduce": mode_reproduce, "replot": mode_replot, "umap_tune": mode_umap_tune, "markers": mode_markers, "replot_atlas": mode_replot_atlas, "glia_check": mode_glia_check, "label_map": mode_label_map, "annotate": mode_annotate, "stromal_check": mode_stromal_check, "lowq_check": mode_lowq_check, "meta_umap": mode_meta_umap, "global_labels": mode_global_labels, "genes": mode_genes, "atlas": mode_atlas,
      "perdataset": mode_perdataset}[args.mode](args)
 
 

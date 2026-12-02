@@ -4,22 +4,38 @@
 
 ## 0. Current pipeline (December 2026)
 
-The current analysis is one script, `scripts/IBD_integration_pipeline.py`, submitted on Cayuga with `scripts/run_IBD_integration_pipeline.sbatch`. It follows the standard scanpy workflow: QC → normalize_total(1e4) + log1p → HVG (seurat_v3, raw counts) → scale (max 10) → PCA (elbow) → optional Harmony (harmonypy) → neighbors → Louvain/Leiden → UMAP. The Step14–Step19 scripts below are the earlier snapshot (18 Nov 2026), kept for reference.
+The current analysis is one script, `scripts/IBD_integration_pipeline.py`, submitted on Cayuga with `scripts/run_IBD_integration_pipeline.sbatch <mode>`. It follows the standard scanpy workflow: QC → normalize_total(1e4) + log1p → HVG (seurat_v3, raw counts) → scale (max 10) → PCA (elbow) → optional Harmony (harmonypy, run to convergence) → neighbors → Louvain/Leiden → UMAP. The Step14–Step19 scripts below are the earlier snapshot (18 Nov 2026), kept for reference.
 
-| Mode | What it does | Output (on Cayuga, not in Git) |
+**Step 1 – reproduce one published study (GSE266546, Nat Commun 2024)**
+
+| sbatch mode | What it does | Output (on Cayuga, not in Git) |
 |---|---|---|
-| `reproduce` | Reproduces GSE266546 (endoscopic biopsies, terminal ileum + ascending colon) with the paper's own parameters: same QC thresholds, 2,000 HVGs, 10 PCs, k = 20, Louvain 0.8, no Harmony. Also runs `pcs30` (30 PCs, no Harmony) and `harmony_sample` (30 PCs + Harmony on SampleID) for a before/after comparison. Compares clusters with the authors' cell types (ARI, NMI, purity, mixing). Writes scanpy standard figures and UMAPs coloured by tissue, patient, histology and cell type. | `results/reproduce_GSE266546/` |
-| `reproduce --subcluster` | Two-step clustering: global clusters → compartments by marker genes → re-cluster each compartment. | `results/reproduce_GSE266546_subcluster/` |
-| `genes` | Gene coverage per dataset. | `results/` |
-| `perdataset` | Runs the same workflow on each dataset separately and checks author vs harmonized labels. | `results/perdataset_check/` |
-| `atlas` | Multi-dataset integration grid: HVG {1500, 2000, 3000} × Harmony batch {none, dataset, donor} × neighbors {15, 30, 50}. GSE125527 excluded by default. | `results/atlas_v1/` |
+| `reproduce` | Paper's own parameters (same QC, 2,000 HVGs, 10 PCs, k = 20, Louvain 0.8, no Harmony) plus 30 PCs with / without Harmony on SampleID; scanpy standard figures; UMAPs by tissue, patient, histology and the paper's 17 Fig 1C cell types (paper colours); agreement with the authors' labels | `results/reproduce_GSE266546/` |
+| `subcluster` | Two-step clustering: global clusters → compartments → re-cluster each compartment | `results/reproduce_GSE266546_subcluster/` |
+| `replot` | Redraw the reproduce UMAPs from the saved coordinates (Fig 1C labels, Stem highlighted) | same folder |
+| `markers` | Dot plots of canonical and data-driven markers for the 17 cell types | same folder |
+| `umap_tune` | Try UMAP min_dist / neighbours for the same embedding | `results/umap_tune_GSE266546/` |
+
+**Step 2 – integrate eight datasets (GSE125527 left out: ~10,000 genes, immune only)**
+
+| sbatch mode | What it does | Output |
+|---|---|---|
+| `perdataset` | Each dataset alone: are its labels separable? | `results/perdataset_check/` |
+| `atlas` | Grid: HVG {1500, 2000, 3000} × Harmony {none, dataset, donor} × k {15, 30, 50} | `results/atlas_v1/` |
+| `atlas_sample_iter30` | Final integration: 2,000 HVGs, 25 PCs, Harmony on sample (converged), k = 30, Leiden 0.5; before/after UMAPs by dataset, location, lineage, sample, disease | `results/atlas_v2_sample_iter30/` |
+| `replot_atlas` | Redraw before/after figures (one colour per sample; single panels) | same folder |
+| `label_map` | Authors' original labels → atlas lineage, and agreement with the integrated clusters | `.../label_map/` |
+| `annotate` | Lineage of each cluster from labels + marker scores; labelled cells keep their label, Unresolved cells take their cluster's lineage | `.../annotate/` |
+| `glia_check`, `stromal_check`, `lowq_check` | Marker / QC checks: glia, fibroblast vs pericyte vs smooth muscle, low-quality cluster | `.../glia_check/`, `.../stromal_check/`, `.../lowq_check/` |
+| `meta_umap` | UMAPs by disease group, sex, age, anti-TNF timepoint and response | `.../meta_umap/` |
+| `global_labels` | Final global label (Epithelial, T/NK, B, Plasma, Myeloid, Fibroblast, Pericyte/SMC, Endothelial, Glia) and QC flags | `.../global_labels/` |
 
 ```bash
 cd /athena/sulab/scratch/$USER/IBD && mkdir -p logs
-sbatch scripts/run_IBD_integration_pipeline.sbatch reproduce   # or: subcluster | genes | perdataset | atlas
+sbatch scripts/run_IBD_integration_pipeline.sbatch reproduce     # any mode from the tables above
 ```
 
-Environment (conda-forge): python 3.10, scanpy 1.11.5, scipy < 1.16, umap-learn < 0.6, pynndescent < 0.6, harmonypy, python-igraph, leidenalg, scikit-misc.
+Environment (conda-forge): python 3.10, scanpy 1.11.5, scipy < 1.16, umap-learn < 0.6, pynndescent < 0.6, harmonypy, python-igraph, leidenalg, scikit-misc. `scripts/jupyter_cayuga.sbatch` starts JupyterLab on a compute node.
 
 ## 1. Scientific goal and current status
 

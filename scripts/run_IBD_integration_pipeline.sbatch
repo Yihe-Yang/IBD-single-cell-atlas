@@ -83,6 +83,10 @@ case "$MODE" in
     python -u scripts/IBD_integration_pipeline.py meta_umap --out results/atlas_v2_sample_iter30/meta_umap \
       --cells results/atlas_v2_sample_iter30/annotate/cells_annotated.csv.gz \
       --metadata metadata/IBD_Sample_Metadata_Master_v11_draft.csv ;;
+  global_labels)
+    # global label: lineages with B / Plasma and Fibroblast / Pericyte-SMC split; flags low-quality cells (seconds)
+    python -u scripts/IBD_integration_pipeline.py global_labels --out results/atlas_v2_sample_iter30/global_labels \
+      --cells results/atlas_v2_sample_iter30/annotate/cells_annotated.csv.gz ;;
   markers)
     # GSE266546 dot plots: rows = Fig 1C cell types, columns = marker genes
     python -u scripts/IBD_integration_pipeline.py markers --base "$IBD" --out results/reproduce_GSE266546 \
@@ -103,6 +107,6 @@ case "$MODE" in
     python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1_region \
       --hvg 2000 --batch none dataset donor --neighbors 30 ;;
   *)
-    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot | umap_tune | atlas_sample | atlas_sample_iter30 | replot_atlas | glia_check | label_map | annotate | stromal_check | lowq_check | meta_umap | markers)"; exit 1 ;;
+    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot | umap_tune | atlas_sample | atlas_sample_iter30 | replot_atlas | glia_check | label_map | annotate | stromal_check | lowq_check | meta_umap | global_labels | markers)"; exit 1 ;;
 esac
 echo "Finished: $(date)"
