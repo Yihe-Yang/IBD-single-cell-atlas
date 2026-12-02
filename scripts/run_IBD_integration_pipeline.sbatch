@@ -1,0 +1,57 @@
+#!/bin/bash
+#SBATCH --job-name=ibd_integration
+#SBATCH --partition=scu-cpu
+#SBATCH --account=cayuga_0096
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=24:00:00
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+
+# Usage (submit from the IBD folder so logs/ lands there):
+#   cd /athena/sulab/scratch/$USER/IBD && mkdir -p logs
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch reproduce
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch subcluster
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch genes
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch perdataset
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch atlas
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch atlas_region
+
+MODE=${1:-reproduce}
+set -eo pipefail
+
+export SCRATCH="/athena/sulab/scratch/$USER"
+export IBD="$SCRATCH/IBD"
+source "$SCRATCH/miniconda3/etc/profile.d/conda.sh"
+conda activate "$IBD/envs/integration_env"   # separate env so scgpt_env is not touched
+set -u
+
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export NUMBA_NUM_THREADS=$SLURM_CPUS_PER_TASK
+cd "$IBD"
+mkdir -p results
+
+echo "Mode: $MODE | node: $(hostname) | CPUs: $SLURM_CPUS_PER_TASK | start: $(date)"
+python -c "import scanpy, harmonypy, igraph, leidenalg, skmisc; print('scanpy', scanpy.__version__)"
+
+case "$MODE" in
+  reproduce)
+    python -u scripts/IBD_integration_pipeline.py reproduce --base "$IBD" --out results/reproduce_GSE266546 ;;
+  subcluster)
+    python -u scripts/IBD_integration_pipeline.py reproduce --base "$IBD" --out results/reproduce_GSE266546_subcluster \
+      --variants paper --subcluster --cache-dir results/reproduce_GSE266546/cache ;;
+  genes)
+    python -u scripts/IBD_integration_pipeline.py genes --base "$IBD" --out results/gene_check ;;
+  perdataset)
+    python -u scripts/IBD_integration_pipeline.py perdataset --base "$IBD" --out results/perdataset_check ;;
+  atlas)
+    python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1 ;;
+  atlas_region)
+    # Recommended setting only (HVG 2000, k 30), no Harmony vs Harmony on dataset / donor,
+    # every UMAP coloured by location; epithelial clusters tabulated by dataset and region.
+    python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1_region \
+      --hvg 2000 --batch none dataset donor --neighbors 30 ;;
+  *)
+    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region)"; exit 1 ;;
+esac
+echo "Finished: $(date)"
