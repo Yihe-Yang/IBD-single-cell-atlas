@@ -13,6 +13,9 @@
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch reproduce
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch subcluster
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch replot
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch umap_tune
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch atlas_sample
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch markers
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch genes
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch perdataset
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch atlas
@@ -43,7 +46,34 @@ case "$MODE" in
       --variants paper --subcluster --cache-dir results/reproduce_GSE266546/cache ;;
   replot)
     # Re-colour the saved reproduce UMAPs with the paper's 17 Fig 1C labels (minutes, nothing recomputed)
-    python -u scripts/IBD_integration_pipeline.py replot --dir results/reproduce_GSE266546 ;;
+    python -u scripts/IBD_integration_pipeline.py replot --dir results/reproduce_GSE266546 --highlight Stem ;;
+  atlas_sample_iter30)
+    # same as atlas_sample, but Harmony may run up to 30 iterations (default 10) so it can converge
+    HARMONY_MAX_ITER=30 python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v2_sample_iter30 \
+      --hvg 2000 --batch none sample --neighbors 30 ;;
+  atlas_sample)
+    # Shujun 12/02: keep blood / lymph node for now; Harmony batch = sample; HVG 2000, k 30; before/after by sample
+    python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v2_sample \
+      --hvg 2000 --batch none sample --neighbors 30 ;;
+  replot_atlas)
+    # redraw atlas before/after figures (location column, one colour per sample) from saved cell tables
+    python -u scripts/IBD_integration_pipeline.py replot_atlas --dir results/atlas_v2_sample ;;
+  glia_check)
+    # glial vs fibroblast markers for the cells in the atlas glia cluster (a few minutes)
+    python -u scripts/IBD_integration_pipeline.py glia_check --base "$IBD" --out results/atlas_v2_sample_iter30/glia_check \
+      --cells results/atlas_v2_sample_iter30/cells_hvg2000_pc25_harmony-sample_k30.csv.gz ;;
+  label_map)
+    # authors' original labels -> atlas_lineage for every dataset, and agreement with the integrated clusters
+    python -u scripts/IBD_integration_pipeline.py label_map --base "$IBD" --out results/atlas_v2_sample_iter30/label_map \
+      --cells results/atlas_v2_sample_iter30/cells_hvg2000_pc25_harmony-sample_k30.csv.gz ;;
+  markers)
+    # GSE266546 dot plots: rows = Fig 1C cell types, columns = marker genes
+    python -u scripts/IBD_integration_pipeline.py markers --base "$IBD" --out results/reproduce_GSE266546 \
+      --cache-dir results/reproduce_GSE266546/cache ;;
+  umap_tune)
+    # Harmony variant: same embedding and clusters, UMAP min_dist x layout neighbours (about 40 min)
+    python -u scripts/IBD_integration_pipeline.py umap_tune --base "$IBD" --out results/umap_tune_GSE266546 \
+      --cache-dir results/reproduce_GSE266546/cache --variant harmony_sample ;;
   genes)
     python -u scripts/IBD_integration_pipeline.py genes --base "$IBD" --out results/gene_check ;;
   perdataset)
@@ -56,6 +86,6 @@ case "$MODE" in
     python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1_region \
       --hvg 2000 --batch none dataset donor --neighbors 30 ;;
   *)
-    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot)"; exit 1 ;;
+    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot | umap_tune | atlas_sample | atlas_sample_iter30 | replot_atlas | glia_check | label_map | markers)"; exit 1 ;;
 esac
 echo "Finished: $(date)"

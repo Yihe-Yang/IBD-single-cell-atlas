@@ -110,6 +110,51 @@ FIG1C_COLORS = {
 }
 
 
+LOCATION_COLORS = {"Ileum": "#ff7f0e", "Colon": "#1f77b4", "Blood": "#d62728", "Lymph node": "#2ca02c", "NA": "#bdbdbd"}
+
+
+def location_from(obs):
+    """Collapse intestinal_region / tissue to four locations, like the Tissue column of GSE266546."""
+    reg = obs.get("intestinal_region", pd.Series("", index=obs.index)).astype(str).str.lower()
+    tis = obs.get("tissue", pd.Series("", index=obs.index)).astype(str).str.lower()
+    loc = pd.Series("NA", index=obs.index)
+    loc[reg.str.contains("colon|rect|sigmoid")] = "Colon"
+    loc[reg.str.contains("ileum")] = "Ileum"
+    loc[tis.str.contains("blood")] = "Blood"
+    loc[tis.str.contains("lymph")] = "Lymph node"
+    cats = [c for c in LOCATION_COLORS if c in set(loc)]
+    return pd.Categorical(loc, categories=cats)
+
+
+def set_location_colors(h):
+    if "location" in h.obs:
+        h.obs["location"] = h.obs["location"].astype("category")
+        h.uns["location_colors"] = [LOCATION_COLORS.get(c, "#bdbdbd") for c in h.obs["location"].cat.categories]
+
+
+def many_colors(n, seed=SEED):
+    """n distinguishable colours (scanpy falls back to plain grey above 102 categories)."""
+    import colorsys
+    rng = np.random.default_rng(seed)
+    cols = []
+    for i in range(n):
+        hue = (i * 0.618033988749895) % 1.0
+        light = (0.35, 0.5, 0.65)[i % 3]
+        sat = (0.9, 0.65)[(i // 3) % 2]
+        cols.append(matplotlib.colors.to_hex(colorsys.hls_to_rgb(hue, light, sat)))
+    return list(rng.permutation(cols))
+
+
+def set_many_colors(h, cols):
+    """Give every categorical column with more than 102 categories its own random colours."""
+    for c in cols:
+        if c in h.obs:
+            h.obs[c] = h.obs[c].astype("category")
+            k = len(h.obs[c].cat.categories)
+            if k > 102:
+                h.uns[f"{c}_colors"] = many_colors(k)
+
+
 def set_fig1c_colors(h, col="Celltypes_Fig1C"):
     """Give the Fig 1C labels the paper's colours (scanpy reads adata.uns['<col>_colors'])."""
     if col in h.obs:
@@ -196,10 +241,14 @@ def hvg_scale_pca(a, n_hvg, batch_key=None, n_comps=50):
     return h
 
 
+HARMONY_MAX_ITER = int(os.environ.get("HARMONY_MAX_ITER", "30"))   # harmonypy default is 10; it stops early once converged
+
+
 def run_harmony(h, key, n_pcs):
     import harmonypy as hm
     x = h.obsm["X_pca"][:, :n_pcs]
-    ho = hm.run_harmony(x, h.obs[[key]].astype(str), vars_use=[key], random_state=SEED)
+    ho = hm.run_harmony(x, h.obs[[key]].astype(str), vars_use=[key], random_state=SEED,
+                        max_iter_harmony=HARMONY_MAX_ITER)
     z = np.asarray(ho.Z_corr)
     return z.T if z.shape[0] != h.n_obs else z
 
@@ -285,7 +334,7 @@ def evaluate(h, rep, label_key, batch_key=None, cluster_key="cluster", max_sil=2
 
 
 def umap_panel(h, colors, path, title):
-    set_fig1c_colors(h)
+    set_fig1c_colors(h); set_many_colors(h, colors); set_location_colors(h)
     ncol = min(3, len(colors)); nrow = int(np.ceil(len(colors) / ncol))
     fig, axes = plt.subplots(nrow, ncol, figsize=(7.5 * ncol, 6 * nrow))
     axes = np.atleast_1d(axes).ravel()
@@ -320,14 +369,18 @@ def scanpy_standard_figures(a, h, out, colors):
 def umap_before_after(before, after, colors, path, titles):
     """Rows = embeddings (e.g. PCA only vs Harmony), columns = metadata, every panel with its legend."""
     set_fig1c_colors(before); set_fig1c_colors(after)
+    set_many_colors(before, colors); set_many_colors(after, colors)
+    set_location_colors(before); set_location_colors(after)
     n = len(colors)
     fig, axes = plt.subplots(2, n, figsize=(9 * n, 14))
     for r, (g, rt) in enumerate(zip([before, after], titles)):
         for c, col in enumerate(colors):
             k = g.obs[col].nunique()
+            many = k > 80
             sc.pl.umap(g, color=col, ax=axes[r, c], show=False, frameon=False,
-                       size=max(120000 / g.n_obs, 0.5), legend_loc="right margin",
-                       legend_fontsize=5 if k > 30 else 7, title=f"{rt}\ncoloured by {col} ({k})")
+                       size=max(120000 / g.n_obs, 0.5), legend_loc=None if many else "right margin",
+                       legend_fontsize=5 if k > 30 else 7,
+                       title=f"{rt}\ncoloured by {col} ({k})" + ("\none colour per category; legend hidden" if many else ""))
     fig.tight_layout(); fig.savefig(path, dpi=150, bbox_inches="tight"); plt.close(fig)
 
 
@@ -749,7 +802,300 @@ def mode_replot(args):
                           ["Tissue", "PatientID", "Histology", "Celltypes_Fig1C", "cluster"],
                           out / "umap_harmony_before_after_fig1c.png",
                           ["PCA only (30 PCs, no Harmony)", "Harmony on SampleID (30 PCs)"])
+    if args.highlight:
+        highlight_figure(kept, args.highlight, args.highlight_color, out)
     log("Done. Results in", out)
+
+
+GLIA_CHECK_GENES = {
+    "Glia": ["S100B", "PLP1", "SOX10", "CDH19", "GFAP", "NRXN1"],
+    "Neuron": ["PHOX2B", "ELAVL4", "SNAP25"],
+    "Fibroblast": ["COL1A1", "COL3A1", "DCN", "PDGFRA"],
+    "Epithelial": ["EPCAM", "KRT8"],
+    "Immune": ["PTPRC"],
+}
+
+
+def mode_glia_check(args):
+    """Do the cells in the glia cluster that were NOT labelled Neural express glial markers?
+    Reads only the needed cells straight from the source matrices (same normalisation as the atlas)."""
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    base = Path(args.base)
+    d = pd.read_csv(args.cells, index_col=0, low_memory=False)
+    d["cluster"] = d["cluster"].astype(str)
+    glia_cl = d.loc[d.atlas_lineage == "Neural", "cluster"].value_counts().index[0]
+    log("glia cluster =", glia_cl)
+    inc = d.cluster == glia_cl
+    rng = np.random.default_rng(SEED)
+    def pick(mask, n):
+        ids = d.index[mask].to_numpy()
+        return list(rng.permutation(ids)[:n]) if len(ids) > n else list(ids)
+    groups = {
+        "Glia cluster: labelled Neural": pick(inc & (d.atlas_lineage == "Neural"), 600),
+        "Glia cluster: GSE231993 (Stromal_unresolved)": pick(inc & (d.dataset == "GSE231993"), 10**6),
+        "Glia cluster: GSE190564 Unresolved": pick(inc & (d.dataset == "GSE190564") & (d.atlas_level2 == "Unresolved"), 10**6),
+        "GSE231993 Stromal_unresolved, other clusters": pick(~inc & (d.dataset == "GSE231993") & (d.atlas_lineage == "Stromal")
+                                                            & (d.atlas_level2 == "Unresolved"), 600),
+        "Fibroblast (reference)": pick(d.atlas_level2 == "Fibroblast", 600),
+        "Epithelial (reference)": pick(d.atlas_lineage == "Epithelial", 400),
+        "T/NK (reference)": pick(d.atlas_lineage == "T/NK", 400),
+    }
+    rows = [(cid, g) for g, ids in groups.items() for cid in ids]
+    sel = pd.DataFrame(rows, columns=["cell_id", "check_group"])
+    parts = sel.cell_id.str.split("|", n=2, expand=True)
+    sel["dataset"], sel["source_h5ad"], sel["source_row"] = parts[0], parts[1], parts[2].astype(np.int64)
+    sel = sel.drop_duplicates("cell_id")
+    for g, n in sel.check_group.value_counts().items():
+        log(f"{g}: {n} cells")
+    maps = gene_maps(base)
+    per_ds = load_counts(base, sel.drop(columns="cell_id"), maps)
+    a = ad.concat(per_ds, join="inner")
+    a.obs["check_group"] = pd.Categorical(a.obs["check_group"], categories=[g for g in groups if g in set(a.obs.check_group)])
+    genes = {k: [x for x in v if x in a.var_names] for k, v in GLIA_CHECK_GENES.items()}
+    genes = {k: v for k, v in genes.items() if v}
+    sc.pl.dotplot(a, genes, groupby="check_group", standard_scale="var", show=False)
+    save_current(out / "dotplot_glia_check.png")
+    flat = [x for v in genes.values() for x in v]
+    x = a[:, flat].X
+    x = x.toarray() if sp.issparse(x) else np.asarray(x)
+    tab = pd.DataFrame(x, columns=flat, index=a.obs_names).groupby(a.obs.check_group.values, observed=True)
+    frac = (tab.agg(lambda v: (v > 0).mean()) * 100).round(1)
+    frac.insert(0, "n_cells", a.obs.check_group.value_counts().reindex(frac.index).to_numpy())
+    frac.to_csv(out / "glia_check_percent_expressing.csv")
+    log("Done. Results in", out)
+
+
+def mode_label_map(args):
+    """How do the authors' original labels map onto atlas_lineage?
+    (1) every cell of each dataset: original label -> atlas_level2 -> atlas_lineage (counts + heatmap);
+    (2) cells used in the atlas: does the integrated cluster agree with the lineage each label was given?"""
+    base, out = Path(args.base), Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    d = base / "metadata/Step17D1_harmonized_v1/cell_index"
+    use = ["dataset", "source_h5ad", "source_row", "cell_type_original", "atlas_level2", "atlas_lineage", "annotation_source"]
+    lineages = ["Epithelial", "T/NK", "B/Plasma", "Myeloid", "Stromal", "Endothelial", "Neural", "Unresolved"]
+    cells = pd.read_csv(args.cells, index_col=0, low_memory=False) if args.cells else None
+    if cells is not None:
+        cells["cluster"] = cells["cluster"].astype(str)
+        maj = cells[cells.atlas_lineage != "Unresolved"].groupby("cluster").atlas_lineage.agg(lambda x: x.value_counts().index[0])
+        cells["cluster_lineage"] = cells.cluster.map(maj)
+    summary, agree_rows = [], []
+    for f in sorted(d.glob("*_harmonized_v1.csv.gz")):
+        ds = f.name.split("_harmonized_v1")[0]
+        if ds in args.exclude:
+            continue
+        x = pd.read_csv(f, dtype=str, keep_default_na=False, usecols=lambda c: c in use)
+        x["cell_type_original"] = x["cell_type_original"].replace("", "(no author label)")
+        src = x["annotation_source"].value_counts().index[0] if "annotation_source" in x else ""
+        tab = pd.crosstab(x.cell_type_original, x.atlas_lineage).reindex(columns=[l for l in lineages if l in set(x.atlas_lineage)])
+        top = tab.idxmax(axis=1)
+        l2 = x.groupby("cell_type_original").atlas_level2.agg(lambda v: v.value_counts().index[0])
+        t = pd.DataFrame({"n_cells": tab.sum(axis=1), "atlas_lineage": top,
+                          "share_in_that_lineage": (tab.max(axis=1) / tab.sum(axis=1)).round(3),
+                          "atlas_level2": l2.reindex(tab.index)})
+        t = t.join(tab)
+        order = sorted(t.index, key=lambda i: (lineages.index(t.loc[i, "atlas_lineage"]) if t.loc[i, "atlas_lineage"] in lineages else 99,
+                                                -t.loc[i, "n_cells"]))
+        t = t.loc[order]
+        t.to_csv(out / f"label_map_{ds}.csv")
+        summary.append({"dataset": ds, "annotation_source": src, "n_cells": len(x), "n_original_labels": len(t),
+                        "labels_split_over_lineages": int((t.share_in_that_lineage < 0.99).sum()),
+                        "cells_unresolved_pct": round(100 * (x.atlas_lineage == "Unresolved").mean(), 1)})
+        frac = tab.loc[order].div(tab.loc[order].sum(axis=1), axis=0)
+        fig, ax = plt.subplots(figsize=(0.6 * frac.shape[1] + 5, 0.22 * frac.shape[0] + 2))
+        ax.imshow(frac.to_numpy(), aspect="auto", cmap="Blues", vmin=0, vmax=1)
+        ax.set_xticks(range(frac.shape[1])); ax.set_xticklabels(frac.columns, rotation=45, ha="right", fontsize=8)
+        ax.set_yticks(range(frac.shape[0]))
+        ax.set_yticklabels([f"{i} (n={int(t.loc[i, 'n_cells'])})" for i in frac.index], fontsize=6)
+        ax.set_title(f"{ds}: original label -> atlas_lineage ({src})", fontsize=9)
+        fig.tight_layout(); fig.savefig(out / f"label_map_{ds}.png", dpi=150, bbox_inches="tight"); plt.close(fig)
+        if cells is not None:
+            ids = ds + "|" + x.source_h5ad + "|" + x.source_row.astype(str)
+            x.index = ids
+            c = cells[cells.dataset == ds].join(x[["cell_type_original"]], how="inner")
+            if len(c):
+                c = c[c.atlas_lineage != "Unresolved"]
+                g = c.groupby("cell_type_original")
+                a = pd.DataFrame({"n_cells_in_atlas": g.size(),
+                                  "atlas_lineage": g.atlas_lineage.agg(lambda v: v.value_counts().index[0]),
+                                  "pct_in_cluster_of_same_lineage": (g.apply(lambda v: (v.atlas_lineage == v.cluster_lineage).mean()) * 100).round(1)})
+                a.insert(0, "dataset", ds)
+                agree_rows.append(a.sort_values("n_cells_in_atlas", ascending=False))
+        log(ds, f"{len(t)} original labels")
+    pd.DataFrame(summary).to_csv(out / "label_map_summary.csv", index=False)
+    if agree_rows:
+        pd.concat(agree_rows).to_csv(out / "label_vs_integrated_cluster.csv")
+    log("Done. Results in", out)
+
+
+def mode_replot_atlas(args):
+    """Redraw the atlas Harmony before/after figure from the saved cells_<run>.csv.gz (no recomputation)."""
+    d, out = Path(args.dir), Path(args.out or args.dir)
+    runs = sorted(d.glob("cells_*_harmony-none_*.csv.gz"))
+    for f0 in runs:
+        for f1 in sorted(d.glob(f0.name.replace("harmony-none", "harmony-*"))):
+            if f1 == f0:
+                continue
+            gs = []
+            for f in (f0, f1):
+                df = pd.read_csv(f, index_col=0, low_memory=False)
+                obs = df.drop(columns=["UMAP1", "UMAP2"])
+                for c in obs:
+                    obs[c] = obs[c].astype(str).replace({"nan": "NA"}).astype("category")
+                obs["location"] = location_from(obs)
+                gs.append(ad.AnnData(obs=obs, obsm={"X_umap": df[["UMAP1", "UMAP2"]].to_numpy()}))
+            cols = [c for c in ["dataset", "location", args.label, "intestinal_region", "tissue", "disease", "inflammation",
+                                "sample_key", "cluster"] if c in gs[0].obs]
+            batch = f1.name.split("harmony-")[1].split("_")[0]
+            name = f1.name.replace("cells_", "").replace(".csv.gz", "")
+            umap_before_after(gs[0], gs[1], cols, out / f"umap_before_after_{name}.png",
+                              ["PCA only (no Harmony)", f"Harmony on {batch}"])
+            log("wrote", f"umap_before_after_{name}.png")
+
+
+def mode_umap_tune(args):
+    """Try UMAP layouts (min_dist x neighbours used for the layout) for one reproduce variant.
+    The PCA / Harmony embedding, the k = 20 clustering graph and the clusters stay the same; only the
+    2-D drawing changes. Scores how cleanly each label occupies its own area of the picture."""
+    from sklearn.neighbors import NearestNeighbors
+    base, out = Path(args.base), Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(args.cache_dir) if args.cache_dir else out / "cache"
+    a = ad.concat([read_gse266546(base, t, cache_dir) for t in ["TI", "AC"]], join="inner")
+    a.obs["Celltypes_Fig1C"] = fig1c_labels(a.obs)
+    a = add_qc(a)
+    a = filter_cells(a, min_counts=500, min_genes=200, max_genes=6000, max_pct_mt=40,
+                     sample_key="SampleID", min_cells_per_sample=100)
+    a.layers["counts"] = a.X.copy()
+    a.X = lognorm_from_library_size(a.layers["counts"], a.obs.total_counts)
+    h = hvg_scale_pca(a, n_hvg=2000); del a
+    v = {"paper": (10, None), "pcs30": (30, None), "harmony_sample": (30, "SampleID")}[args.variant]
+    g = ad.AnnData(obs=h.obs[["Tissue", "PatientID", "SampleID", "Celltypes", "Celltypes_Fig1C"]].copy())
+    g.obsm["rep"] = run_harmony(h, v[1], v[0]) if v[1] else h.obsm["X_pca"][:, :v[0]]
+    del h
+    log(f"Variant {args.variant}: {v[0]} PCs, Harmony on {v[1]}; {g.n_obs} cells")
+    graph_k = {}
+    rows, panels = [], []
+    lab = g.obs["Celltypes_Fig1C"].astype(str).to_numpy()
+    focus = ["Stem", "Cycling TA", "Colonocyte", "Enterocyte"]
+    for k in args.umap_neighbors:
+        key = f"nn{k}"
+        tr = _KNNAsMatrix(g.n_obs, k) if g.n_obs >= 8192 else None
+        sc.pp.neighbors(g, n_neighbors=k, use_rep="rep", random_state=SEED, transformer=tr, key_added=key)
+        for md in args.min_dist:
+            for sp_ in args.spread:
+                name = f"k{k}_mindist{md}_spread{sp_}"; log("UMAP", name)
+                sc.tl.umap(g, neighbors_key=key, min_dist=md, spread=sp_, random_state=SEED)
+                xy = g.obsm["X_umap"].copy()
+                nn = NearestNeighbors(n_neighbors=16).fit(xy)
+                idx = nn.kneighbors(xy, return_distance=False)[:, 1:]
+                same = (lab[idx] == lab[:, None]).mean(axis=1)    # share of picture-neighbours with the same label
+                row = {"layout": name, "umap_neighbors": k, "min_dist": md, "spread": sp_,
+                       "label_consistency_all": float(same.mean())}
+                for f in focus:
+                    row[f"label_consistency_{f.replace(' ', '_')}"] = float(same[lab == f].mean())
+                rows.append(row)
+                pd.DataFrame(xy, index=g.obs_names, columns=["UMAP1", "UMAP2"]).join(
+                    g.obs[["Tissue", "Celltypes", "Celltypes_Fig1C"]]).to_csv(out / f"cells_{args.variant}_{name}.csv.gz")
+                panels.append((name, xy))
+                pd.DataFrame(rows).to_csv(out / f"umap_tune_{args.variant}_metrics.csv", index=False)
+    # one grid: Fig 1C colours, Stem in red on top
+    n = len(panels); ncol = min(3, n); nrow = int(np.ceil(n / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(9 * ncol, 8 * nrow), squeeze=False)
+    for ax in axes.ravel()[n:]:
+        ax.axis("off")
+    order = np.argsort(np.isin(lab, args.highlight), kind="stable")
+    for ax, (name, xy), row in zip(axes.ravel(), panels, rows):
+        p = ad.AnnData(obs=g.obs.iloc[order][["Celltypes_Fig1C"]].copy(), obsm={"X_umap": xy[order]})
+        set_fig1c_colors(p)
+        p.uns["Celltypes_Fig1C_colors"] = [args.highlight_color if c in args.highlight else FIG1C_COLORS.get(c, "#bdbdbd")
+                                           for c in p.obs["Celltypes_Fig1C"].cat.categories]
+        sc.pl.umap(p, color="Celltypes_Fig1C", ax=ax, show=False, frameon=False, size=max(120000 / p.n_obs, 0.5),
+                   legend_loc="right margin", legend_fontsize=7,
+                   title=f"{name}\nlabel consistency {row['label_consistency_all']:.2f} "
+                         f"(Stem {row['label_consistency_Stem']:.2f})")
+    fig.suptitle(f"GSE266546 {args.variant}: UMAP layout only (same embedding and clusters); "
+                 f"{', '.join(args.highlight)} in red (k20_mindist0.5 = the current figure)", fontsize=14, y=1.02)
+    fig.tight_layout(); fig.savefig(out / f"umap_tune_{args.variant}.png", dpi=150, bbox_inches="tight"); plt.close(fig)
+    log("Done. Results in", out)
+
+
+CANONICAL_FIG1C = {
+    "Stem": ["LGR5", "OLFM4", "ASCL2", "SMOC2"],
+    "Cycling TA": ["MKI67", "TOP2A", "PCNA"],
+    "Colonocyte": ["CA1", "CA2", "SLC26A3", "AQP8", "CEACAM7"],
+    "Enterocyte": ["APOA4", "APOB", "FABP6", "RBP2", "SLC10A2"],
+    "Goblet Proliferating": ["MUC2", "MKI67"],
+    "Goblet": ["MUC2", "TFF3", "SPINK4", "ZG16"],
+    "BEST4/OTOP2": ["BEST4", "OTOP2", "CA7", "SPIB"],
+    "EEC": ["CHGA", "CHGB", "PYY", "GCG"],
+    "Tuft": ["POU2F3", "TRPM5", "SH2D6", "LRMP"],
+    "Paneth": ["DEFA5", "DEFA6", "REG3A"],
+    "B": ["MS4A1", "CD79A", "CD19"],
+    "Plasma": ["JCHAIN", "MZB1", "IGHA1"],
+    "Myeloid": ["CD68", "C1QA", "CD14", "LYZ"],
+    "NK": ["NKG7", "GNLY", "KLRD1", "KLRF1"],
+    "T": ["CD3E", "CD3D", "CD4", "CD8A", "IL7R"],
+    "Mast": ["TPSAB1", "CPA3", "KIT"],
+    "Stromal": ["COL1A1", "COL3A1", "PECAM1", "VWF"],
+}
+
+
+def mode_markers(args):
+    """Marker dot plots for GSE266546 at the Fig 1C level: rows = cell types, columns = marker genes.
+    (1) canonical markers from the literature; (2) the top genes scanpy finds for each type (Wilcoxon)."""
+    base, out = Path(args.base), Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(args.cache_dir) if args.cache_dir else out / "cache"
+    a = ad.concat([read_gse266546(base, t, cache_dir) for t in ["TI", "AC"]], join="inner")
+    a.obs["Celltypes_Fig1C"] = fig1c_labels(a.obs)
+    a = add_qc(a)
+    a = filter_cells(a, min_counts=500, min_genes=200, max_genes=6000, max_pct_mt=40,
+                     sample_key="SampleID", min_cells_per_sample=100)
+    a.X = lognorm_from_library_size(a.X, a.obs.total_counts)
+    set_fig1c_colors(a)
+    log(f"{a.n_obs} cells, {a.n_vars} genes")
+    present = {k: [x for x in v if x in a.var_names] for k, v in CANONICAL_FIG1C.items()}
+    present = {k: v for k, v in present.items() if v and k in set(a.obs["Celltypes_Fig1C"].astype(str))}
+    sc.pl.dotplot(a, present, groupby="Celltypes_Fig1C", standard_scale="var", show=False)
+    save_current(out / "dotplot_fig1c_canonical_markers.png")
+    # data-driven markers on a balanced subsample (max N cells per type) for speed
+    rng = np.random.default_rng(SEED)
+    keep = np.concatenate([rng.permutation(np.flatnonzero(a.obs["Celltypes_Fig1C"].to_numpy() == c))[:args.max_cells_per_type]
+                           for c in a.obs["Celltypes_Fig1C"].cat.categories])
+    b = a[np.sort(keep)].copy()
+    genes = b.var_names.astype(str)
+    b = b[:, ~(genes.str.startswith("MT-") | genes.str.match(r"^RP[SL]\d"))].copy()   # skip mito / ribosomal genes
+    sc.tl.rank_genes_groups(b, "Celltypes_Fig1C", method="wilcoxon")
+    sc.get.rank_genes_groups_df(b, group=None).groupby("group", observed=True).head(25).to_csv(
+        out / "top_markers_fig1c.csv", index=False)
+    sc.pl.rank_genes_groups_dotplot(b, n_genes=args.n_genes, standard_scale="var", show=False)
+    save_current(out / "dotplot_fig1c_top_markers.png")
+    log("Done. Results in", out)
+
+
+def highlight_figure(kept, labels, color, out):
+    """Same UMAPs, with chosen Fig 1C labels (e.g. Stem) recoloured and drawn on top so they are easy to find.
+    Left: all 17 types (highlighted ones in `color`); right: highlighted types only, everything else grey."""
+    names = [n for n in ["paper", "pcs30", "harmony_sample"] if n in kept]
+    titles = {"paper": "Paper parameters (10 PCs, no Harmony)", "pcs30": "30 PCs, no Harmony",
+              "harmony_sample": "Harmony on SampleID (30 PCs)"}
+    fig, axes = plt.subplots(len(names), 2, figsize=(20, 8 * len(names)), squeeze=False)
+    for r, n in enumerate(names):
+        g = kept[n]
+        lab = g.obs["Celltypes_Fig1C"].astype(str)
+        g = g[np.argsort(lab.isin(labels).to_numpy(), kind="stable")].copy()   # highlighted cells drawn last
+        set_fig1c_colors(g)
+        cats = list(g.obs["Celltypes_Fig1C"].cat.categories)
+        g.uns["Celltypes_Fig1C_colors"] = [color if c in labels else FIG1C_COLORS.get(c, "#bdbdbd") for c in cats]
+        size = max(120000 / g.n_obs, 0.5)
+        sc.pl.umap(g, color="Celltypes_Fig1C", ax=axes[r, 0], show=False, frameon=False, size=size,
+                   legend_loc="right margin", legend_fontsize=8,
+                   title=f"{titles[n]}\n{', '.join(labels)} highlighted")
+        sc.pl.umap(g, color="Celltypes_Fig1C", groups=[l for l in labels if l in cats], ax=axes[r, 1], show=False,
+                   frameon=False, size=size, legend_loc="right margin", legend_fontsize=8,
+                   title=f"{titles[n]}\nonly {', '.join(labels)}")
+    fig.tight_layout()
+    fig.savefig(out / f"umap_highlight_{'_'.join(l.replace(' ', '') for l in labels)}_fig1c.png",
+                dpi=150, bbox_inches="tight")
+    plt.close(fig)
 
 
 def mode_atlas(args):
@@ -761,15 +1107,19 @@ def mode_atlas(args):
     per_ds = load_counts(base, idx, maps)
     a = ad.concat(per_ds, join="inner", label="dataset_check")  # shared genes only, AFTER normalisation
     a.obs["donor_key"] = a.obs["dataset"].astype(str) + "|" + a.obs["donor_id"].astype(str)
+    a.obs["sample_key"] = a.obs["dataset"].astype(str) + "|" + a.obs["sample_uid"].astype(str)
     log(f"Combined: {a.n_obs} cells x {a.n_vars} shared genes")
     a = filter_cells(a, args.min_counts, args.min_genes, args.max_genes, args.max_pct_mt,
                      sample_key="sample_uid", min_cells_per_sample=1)
     pd.crosstab(a.obs.dataset, a.obs[args.label]).to_csv(out / "cells_per_dataset_and_label.csv")
-    batch_cols = {"none": None, "dataset": "dataset", "donor": "donor_key", "sample": "sample_uid"}
+    batch_cols = {"none": None, "dataset": "dataset", "donor": "donor_key", "sample": "sample_key"}
 
     # Metadata to colour by (location first, as the teachers asked); only columns with information.
     meta = [c for c in ["dataset", args.label, "intestinal_region", "tissue", "disease", "inflammation"]
             if c in a.obs and a.obs[c].astype(str).replace({"nan": np.nan, "": np.nan}).notna().any()]
+    a.obs["location"] = location_from(a.obs)       # Ileum / Colon / Blood / Lymph node
+    meta.insert(1, "location")
+    meta.append("sample_key")                     # batch-effect check: are samples mixed after Harmony?
     for c in meta:
         a.obs[c] = a.obs[c].astype(str).replace({"nan": "NA", "": "NA"}).astype("category")
     for c in ["intestinal_region", "tissue"]:
@@ -905,6 +1255,37 @@ def main():
     rp = sub.add_parser("replot", help="redraw reproduce figures with the paper's Fig 1C labels (no recomputation)")
     rp.add_argument("--dir", required=True, help="reproduce output folder containing cells_<variant>.csv.gz")
     rp.add_argument("--out", default="", help="default: same folder")
+    rp.add_argument("--highlight", nargs="*", default=[], help="Fig 1C labels to recolour and draw on top, e.g. Stem")
+    rp.add_argument("--highlight-color", default="#e41a1c")
+
+    u = sub.add_parser("umap_tune", help="try UMAP min_dist / spread / neighbours for one reproduce variant")
+    u.add_argument("--base", required=True); u.add_argument("--out", required=True)
+    u.add_argument("--cache-dir", default="")
+    u.add_argument("--variant", default="harmony_sample", choices=["paper", "pcs30", "harmony_sample"])
+    u.add_argument("--min-dist", type=float, nargs="+", default=[0.05, 0.2, 0.5])
+    u.add_argument("--spread", type=float, nargs="+", default=[1.0])
+    u.add_argument("--umap-neighbors", type=int, nargs="+", default=[20, 50])
+    u.add_argument("--highlight", nargs="*", default=["Stem"])
+    u.add_argument("--highlight-color", default="#e41a1c")
+
+    gc = sub.add_parser("glia_check", help="glial / fibroblast markers for cells in the atlas glia cluster")
+    gc.add_argument("--base", required=True); gc.add_argument("--out", required=True)
+    gc.add_argument("--cells", required=True, help="atlas cells_<run>.csv.gz with cluster, dataset and labels")
+
+    lm = sub.add_parser("label_map", help="authors' original labels vs atlas_lineage, per dataset")
+    lm.add_argument("--base", required=True); lm.add_argument("--out", required=True)
+    lm.add_argument("--cells", default="", help="optional atlas cells_<run>.csv.gz to check agreement with integrated clusters")
+    lm.add_argument("--exclude", nargs="*", default=["GSE125527"])
+
+    ra = sub.add_parser("replot_atlas", help="redraw atlas before/after figures from saved cells_*.csv.gz")
+    ra.add_argument("--dir", required=True); ra.add_argument("--out", default="")
+    ra.add_argument("--label", default="atlas_lineage")
+
+    mk = sub.add_parser("markers", help="GSE266546 marker dot plots at the Fig 1C level")
+    mk.add_argument("--base", required=True); mk.add_argument("--out", required=True)
+    mk.add_argument("--cache-dir", default="")
+    mk.add_argument("--n-genes", type=int, default=3, help="top genes per cell type in the data-driven dot plot")
+    mk.add_argument("--max-cells-per-type", type=int, default=2000)
 
     g = sub.add_parser("genes", help="gene-overlap diagnostic across datasets")
     g.add_argument("--base", required=True); g.add_argument("--out", required=True)
@@ -945,7 +1326,7 @@ def main():
 
     args = p.parse_args()
     np.random.seed(SEED)
-    {"reproduce": mode_reproduce, "replot": mode_replot, "genes": mode_genes, "atlas": mode_atlas,
+    {"reproduce": mode_reproduce, "replot": mode_replot, "umap_tune": mode_umap_tune, "markers": mode_markers, "replot_atlas": mode_replot_atlas, "glia_check": mode_glia_check, "label_map": mode_label_map, "genes": mode_genes, "atlas": mode_atlas,
      "perdataset": mode_perdataset}[args.mode](args)
 
 
