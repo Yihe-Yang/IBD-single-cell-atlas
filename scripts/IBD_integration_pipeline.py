@@ -84,6 +84,52 @@ GSE266546_BROAD = {
     "Mast": "Mast", "Fibro.": "Stromal", "Endo.": "Stromal",
 }  # everything else in this dataset is epithelial
 
+# The 17 labels of the paper's Fig 1C UMAP ("Annotation"); the GEO Celltypes column has 28 finer labels.
+GSE266546_FIG1C = {
+    "Stem": "Stem", "Cycling TA": "Cycling TA",
+    "Early Colonocyte": "Colonocyte", "Intermediate Colonocyte": "Colonocyte", "Mature Colonocyte": "Colonocyte",
+    "Early Enterocyte": "Enterocyte", "Intermediate Enterocyte": "Enterocyte", "Mature Enterocyte": "Enterocyte",
+    "Goblet Proliferating": "Goblet Proliferating",
+    "Early Goblet": "Goblet", "Mature Goblet": "Goblet",
+    "BEST4/OTOP2": "BEST4/OTOP2", "EEC": "EEC", "Tuft": "Tuft", "Paneth": "Paneth",
+    "B": "B", "B Proliferating": "B", "Plasma": "Plasma",
+    "Recruited Macro.": "Myeloid", "Resident Macro.": "Myeloid", "Neutrophils": "Myeloid",
+    "NK": "NK", "T": "T", "T Proliferating": "T", "Mast": "Mast",
+    "Fibro.": "Stromal", "Endo.": "Stromal",
+}
+FIG1C_ORDER = ["Stem", "Cycling TA", "Colonocyte", "Enterocyte", "Goblet Proliferating", "Goblet", "BEST4/OTOP2",
+               "EEC", "Tuft", "Paneth", "B", "Plasma", "Myeloid", "NK", "T", "Mast", "Stromal"]
+
+
+# Colours read off the Fig 1C legend (snapped to the ColorBrewer "Paired" colours where they match)
+FIG1C_COLORS = {
+    "Stem": "#ff7f00", "Cycling TA": "#fdbf6f", "Colonocyte": "#73abc7", "Enterocyte": "#a29cbe",
+    "Goblet Proliferating": "#b2df8a", "Goblet": "#33a02c", "BEST4/OTOP2": "#979c31", "EEC": "#851e4f",
+    "Tuft": "#33238b", "Paneth": "#651208", "B": "#bc862c", "Plasma": "#826ab1", "Myeloid": "#fb9a99",
+    "NK": "#3087b6", "T": "#68c1a3", "Mast": "#bf5e16", "Stromal": "#aa5a2a",
+}
+
+
+def set_fig1c_colors(h, col="Celltypes_Fig1C"):
+    """Give the Fig 1C labels the paper's colours (scanpy reads adata.uns['<col>_colors'])."""
+    if col in h.obs:
+        h.obs[col] = h.obs[col].astype("category")
+        h.uns[f"{col}_colors"] = [FIG1C_COLORS.get(c, "#bdbdbd") for c in h.obs[col].cat.categories]
+
+
+def fig1c_labels(obs):
+    """Collapse the 28 GEO labels to the 17 of Fig 1C. LND (not shown in Fig 1C) is absorptive
+    epithelium: counted as Enterocyte in ileum and Colonocyte in colon."""
+    ct = obs["Celltypes"].astype(str)
+    lab = ct.map(GSE266546_FIG1C)
+    is_lnd = ct.eq("LND")
+    ileum = obs["Tissue"].astype(str).str.lower().str.contains("ile")
+    lab[is_lnd & ileum] = "Enterocyte"
+    lab[is_lnd & ~ileum] = "Colonocyte"
+    lab = lab.fillna(ct)                       # any label not in the table is kept as is
+    cats = [c for c in FIG1C_ORDER if c in set(lab)] + sorted(set(lab) - set(FIG1C_ORDER))
+    return pd.Categorical(lab, categories=cats)
+
 
 def log(*msg):
     print(time.strftime("[%H:%M:%S]"), *msg, flush=True)
@@ -239,6 +285,7 @@ def evaluate(h, rep, label_key, batch_key=None, cluster_key="cluster", max_sil=2
 
 
 def umap_panel(h, colors, path, title):
+    set_fig1c_colors(h)
     ncol = min(3, len(colors)); nrow = int(np.ceil(len(colors) / ncol))
     fig, axes = plt.subplots(nrow, ncol, figsize=(7.5 * ncol, 6 * nrow))
     axes = np.atleast_1d(axes).ravel()
@@ -272,6 +319,7 @@ def scanpy_standard_figures(a, h, out, colors):
 
 def umap_before_after(before, after, colors, path, titles):
     """Rows = embeddings (e.g. PCA only vs Harmony), columns = metadata, every panel with its legend."""
+    set_fig1c_colors(before); set_fig1c_colors(after)
     n = len(colors)
     fig, axes = plt.subplots(2, n, figsize=(9 * n, 14))
     for r, (g, rt) in enumerate(zip([before, after], titles)):
@@ -343,6 +391,7 @@ def mode_reproduce(args):
     a = parts[0] if len(parts) == 1 else ad.concat(parts, join="inner")
     del parts
     a.obs["broad_author"] = a.obs.Celltypes.map(GSE266546_BROAD).fillna("Epithelial")
+    a.obs["Celltypes_Fig1C"] = fig1c_labels(a.obs)
     log(f"Loaded {a.n_obs} cells x {a.n_vars} genes ({'+'.join(tissues)} endoscopy)")
 
     # QC exactly as reported
@@ -356,7 +405,7 @@ def mode_reproduce(args):
     if not args.subcluster:
         del a.layers["counts"]              # not needed any more; frees memory
     elbow_plot(h.uns["pca"]["variance_ratio"], 10, out / "elbow_plot.png", "GSE266546 PCA (paper uses 10 PCs)")
-    meta_cols = ["Tissue", "PatientID", "Histology", "Celltypes"]
+    meta_cols = ["Tissue", "PatientID", "Histology", "Celltypes_Fig1C"]
     log("scanpy standard figures")
     scanpy_standard_figures(a, h, out, meta_cols)
 
@@ -376,11 +425,13 @@ def mode_reproduce(args):
         graph_cluster_umap(g, "rep", v["k"], "louvain", v["res"])
         m_fine = evaluate(g, "rep", "Celltypes", batch_key="SampleID")
         m_broad = evaluate(g, "rep", "broad_author")
+        m_fig = evaluate(g, "rep", "Celltypes_Fig1C")
         rows.append({"variant": name, **v, **{f"fine_{k}": val for k, val in m_fine.items()},
+                     **{f"fig1c_{k}": m_fig[k] for k in ["ARI", "NMI", "purity", "label_asw"] if k in m_fig},
                      "broad_purity": m_broad["purity"], "broad_label_asw": m_broad.get("label_asw")})
         if name == "paper":
             paper_clusters = g.obs["cluster"].copy()
-        umap_panel(g, ["Tissue", "PatientID", "Histology", "Celltypes", "cluster"],
+        umap_panel(g, ["Tissue", "PatientID", "Histology", "Celltypes_Fig1C", "Celltypes", "cluster"],
                    out / f"umap_{name}.png", f"GSE266546 endoscopy - {name}")
         s = contingency(g, "cluster", "Celltypes", str(out / f"contingency_{name}"))
         pd.DataFrame(g.obsm["X_umap"], index=g.obs_names, columns=["UMAP1", "UMAP2"]).join(g.obs).to_csv(
@@ -397,7 +448,7 @@ def mode_reproduce(args):
                           out / "umap_harmony_before_after.png",
                           ["PCA only (30 PCs, no Harmony)", "Harmony on SampleID (30 PCs)"])
     if "paper" in kept:
-        umap_panel(kept["paper"], ["Tissue", "PatientID", "Celltypes"], out / "umap_paper_by_location_patient_celltype.png",
+        umap_panel(kept["paper"], ["Tissue", "PatientID", "Celltypes_Fig1C"], out / "umap_paper_by_location_patient_celltype.png",
                    "GSE266546 with the paper's parameters (10 PCs, no Harmony)")
 
     # Marker sanity check on the author labels (do canonical markers look right?)
@@ -664,6 +715,43 @@ def region_check(g, label, prefix):
     frac.to_csv(f"{prefix}_cluster_by_dataset_and_region.csv")
 
 
+def mode_replot(args):
+    """Redraw the reproduce figures from the saved cells_<variant>.csv.gz (UMAP coordinates + metadata),
+    with the cell types collapsed to the 17 labels of the paper's Fig 1C. Nothing is recomputed."""
+    d, out = Path(args.dir), Path(args.out or args.dir); out.mkdir(parents=True, exist_ok=True)
+    kept, rows = {}, []
+    for name in ["paper", "pcs30", "harmony_sample"]:
+        f = d / f"cells_{name}.csv.gz"
+        if not f.exists():
+            log("missing", f); continue
+        df = pd.read_csv(f, index_col=0, low_memory=False)
+        obs = df.drop(columns=["UMAP1", "UMAP2"])
+        obs["Celltypes_Fig1C"] = fig1c_labels(obs)
+        for c in ["Tissue", "PatientID", "Histology", "Celltypes", "cluster"]:
+            if c in obs:
+                obs[c] = obs[c].astype(str).astype("category")
+        g = ad.AnnData(obs=obs, obsm={"X_umap": df[["UMAP1", "UMAP2"]].to_numpy()})
+        kept[name] = g
+        lab, cl = g.obs["Celltypes_Fig1C"].astype(str), g.obs["cluster"]
+        tab = pd.crosstab(cl, lab)
+        rows.append({"variant": name, "n_cells": g.n_obs, "n_clusters": cl.nunique(), "n_labels": lab.nunique(),
+                     "ARI_fig1c": adjusted_rand_score(lab, cl), "NMI_fig1c": normalized_mutual_info_score(lab, cl),
+                     "purity_fig1c": float(tab.max(axis=1).sum() / tab.to_numpy().sum())})
+        contingency(g, "cluster", "Celltypes_Fig1C", str(out / f"contingency_fig1c_{name}"))
+        log(name, "loaded", g.n_obs, "cells")
+    pd.DataFrame(rows).to_csv(out / "metrics_fig1c_labels.csv", index=False)
+    if "paper" in kept:
+        umap_panel(kept["paper"], ["Tissue", "PatientID", "Celltypes_Fig1C"],
+                   out / "umap_paper_by_location_patient_celltype_fig1c.png",
+                   "GSE266546 with the paper's parameters (10 PCs, no Harmony)")
+    if "pcs30" in kept and "harmony_sample" in kept:
+        umap_before_after(kept["pcs30"], kept["harmony_sample"],
+                          ["Tissue", "PatientID", "Histology", "Celltypes_Fig1C", "cluster"],
+                          out / "umap_harmony_before_after_fig1c.png",
+                          ["PCA only (30 PCs, no Harmony)", "Harmony on SampleID (30 PCs)"])
+    log("Done. Results in", out)
+
+
 def mode_atlas(args):
     base, out = Path(args.base), Path(args.out); out.mkdir(parents=True, exist_ok=True)
     maps = gene_maps(base)
@@ -814,6 +902,10 @@ def main():
     r.add_argument("--sub-resolution", type=float, default=1.0)
     r.add_argument("--cache-dir", default="", help="where the h5ad copy of the GEO text matrices lives (default OUT/cache)")
 
+    rp = sub.add_parser("replot", help="redraw reproduce figures with the paper's Fig 1C labels (no recomputation)")
+    rp.add_argument("--dir", required=True, help="reproduce output folder containing cells_<variant>.csv.gz")
+    rp.add_argument("--out", default="", help="default: same folder")
+
     g = sub.add_parser("genes", help="gene-overlap diagnostic across datasets")
     g.add_argument("--base", required=True); g.add_argument("--out", required=True)
 
@@ -853,7 +945,7 @@ def main():
 
     args = p.parse_args()
     np.random.seed(SEED)
-    {"reproduce": mode_reproduce, "genes": mode_genes, "atlas": mode_atlas,
+    {"reproduce": mode_reproduce, "replot": mode_replot, "genes": mode_genes, "atlas": mode_atlas,
      "perdataset": mode_perdataset}[args.mode](args)
 
 

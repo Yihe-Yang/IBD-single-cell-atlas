@@ -12,6 +12,7 @@
 #   cd /athena/sulab/scratch/$USER/IBD && mkdir -p logs
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch reproduce
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch subcluster
+#   sbatch scripts/run_IBD_integration_pipeline.sbatch replot
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch genes
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch perdataset
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch atlas
@@ -40,6 +41,9 @@ case "$MODE" in
   subcluster)
     python -u scripts/IBD_integration_pipeline.py reproduce --base "$IBD" --out results/reproduce_GSE266546_subcluster \
       --variants paper --subcluster --cache-dir results/reproduce_GSE266546/cache ;;
+  replot)
+    # Re-colour the saved reproduce UMAPs with the paper's 17 Fig 1C labels (minutes, nothing recomputed)
+    python -u scripts/IBD_integration_pipeline.py replot --dir results/reproduce_GSE266546 ;;
   genes)
     python -u scripts/IBD_integration_pipeline.py genes --base "$IBD" --out results/gene_check ;;
   perdataset)
@@ -52,6 +56,6 @@ case "$MODE" in
     python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1_region \
       --hvg 2000 --batch none dataset donor --neighbors 30 ;;
   *)
-    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region)"; exit 1 ;;
+    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot)"; exit 1 ;;
 esac
 echo "Finished: $(date)"
