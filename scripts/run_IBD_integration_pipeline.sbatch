@@ -15,7 +15,6 @@
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch genes
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch perdataset
 #   sbatch scripts/run_IBD_integration_pipeline.sbatch atlas
-#   sbatch scripts/run_IBD_integration_pipeline.sbatch atlas_region
 
 MODE=${1:-reproduce}
 set -eo pipefail
@@ -46,12 +45,7 @@ case "$MODE" in
     python -u scripts/IBD_integration_pipeline.py perdataset --base "$IBD" --out results/perdataset_check ;;
   atlas)
     python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1 ;;
-  atlas_region)
-    # Recommended setting only (HVG 2000, k 30), no Harmony vs Harmony on dataset / donor,
-    # every UMAP coloured by location; epithelial clusters tabulated by dataset and region.
-    python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1_region \
-      --hvg 2000 --batch none dataset donor --neighbors 30 ;;
   *)
-    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region)"; exit 1 ;;
+    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas)"; exit 1 ;;
 esac
 echo "Finished: $(date)"

@@ -643,27 +643,6 @@ def mode_genes(args):
 # ---------------------------------------------------------------------------
 # Mode 3: global atlas integration with a parameter grid
 # ---------------------------------------------------------------------------
-def region_check(g, label, prefix):
-    """Epithelial clusters: which datasets and which intestinal regions they come from.
-    Tells whether a dataset-specific epithelial cluster is a location (e.g. ileum) or a leftover batch effect."""
-    e = g.obs[g.obs[label].astype(str) == "Epithelial"]
-    if e.empty:
-        return
-    region = "intestinal_region" if "intestinal_region" in e else ("tissue" if "tissue" in e else None)
-    tabs = [pd.crosstab(e["cluster"], e["dataset"]).add_prefix("dataset:")]
-    if region:
-        tabs.append(pd.crosstab(e["cluster"], e[region]).add_prefix(f"{region}:"))
-    t = pd.concat(tabs, axis=1)
-    t.insert(0, "n_cells", t.filter(like="dataset:").sum(axis=1))
-    t = t[t["n_cells"] >= 100].sort_values("n_cells", ascending=False)
-    frac = t.drop(columns="n_cells").copy()
-    for pre in ["dataset:", f"{region}:"] if region else ["dataset:"]:
-        cols = [c for c in frac if c.startswith(pre)]
-        frac[cols] = frac[cols].div(frac[cols].sum(axis=1), axis=0).round(2)
-    frac.insert(0, "n_cells", t["n_cells"])
-    frac.to_csv(f"{prefix}_cluster_by_dataset_and_region.csv")
-
-
 def mode_atlas(args):
     base, out = Path(args.base), Path(args.out); out.mkdir(parents=True, exist_ok=True)
     maps = gene_maps(base)
@@ -678,16 +657,6 @@ def mode_atlas(args):
                      sample_key="sample_uid", min_cells_per_sample=1)
     pd.crosstab(a.obs.dataset, a.obs[args.label]).to_csv(out / "cells_per_dataset_and_label.csv")
     batch_cols = {"none": None, "dataset": "dataset", "donor": "donor_key", "sample": "sample_uid"}
-
-    # Metadata to colour by (location first, as the teachers asked); only columns with information.
-    meta = [c for c in ["dataset", args.label, "intestinal_region", "tissue", "disease", "inflammation"]
-            if c in a.obs and a.obs[c].astype(str).replace({"nan": np.nan, "": np.nan}).notna().any()]
-    for c in meta:
-        a.obs[c] = a.obs[c].astype(str).replace({"nan": "NA", "": "NA"}).astype("category")
-    for c in ["intestinal_region", "tissue"]:
-        if c in a.obs:
-            pd.crosstab(a.obs.dataset, a.obs[c]).to_csv(out / f"cells_per_dataset_and_{c}.csv")
-    keep_embeddings = {}
 
     rows = []
     for n_hvg in args.hvg:
@@ -705,20 +674,11 @@ def mode_atlas(args):
                 m = evaluate(g, "rep", args.label, batch_key="dataset")
                 rows.append({"run": name, "n_hvg": n_hvg, "n_pcs": n_pcs, "harmony_batch": batch,
                              "n_neighbors": k, **m})
-                umap_panel(g, meta + ["cluster"], out / f"umap_{name}.png", name)
-                extra = [c for c in ["sample_uid", "donor_key", "atlas_level2"] if c in g.obs]
+                umap_panel(g, ["dataset", args.label, "disease", "cluster"], out / f"umap_{name}.png", name)
                 pd.DataFrame(g.obsm["X_umap"], index=g.obs_names, columns=["UMAP1", "UMAP2"]).join(
-                    g.obs[list(dict.fromkeys(meta + extra + ["cluster"]))]).to_csv(out / f"cells_{name}.csv.gz")
-                region_check(g, args.label, out / f"epithelium_{name}")
-                keep_embeddings[(n_hvg, batch, k)] = ad.AnnData(obs=g.obs.copy(), obsm={"X_umap": g.obsm["X_umap"]})  # small copy, no graph
+                    g.obs[["dataset", "sample_uid", args.label, "cluster"]]).to_csv(out / f"cells_{name}.csv.gz")
                 pd.DataFrame(rows).to_csv(out / "metrics.csv", index=False)  # write as we go
     met = pd.DataFrame(rows)
-    # Before/after Harmony figure (same HVG and k), every panel with its legend
-    for (n_hvg, batch, k), g in keep_embeddings.items():
-        if batch != "none" and (n_hvg, "none", k) in keep_embeddings:
-            before = keep_embeddings[(n_hvg, "none", k)]
-            umap_before_after(before, g, meta + ["cluster"], out / f"umap_before_after_harmony-{batch}_hvg{n_hvg}_k{k}.png",
-                              [f"PCA only (HVG {n_hvg}, k {k}, no Harmony)", f"Harmony on {batch} (HVG {n_hvg}, k {k})"])
     (out / "README.md").write_text(
         "# Global atlas integration grid\n\n"
         f"Datasets: {', '.join(datasets)} (excluded: {', '.join(args.exclude) or 'none'})\n\n"
