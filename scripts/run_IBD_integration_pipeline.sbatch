@@ -66,6 +66,10 @@ case "$MODE" in
     # authors' original labels -> atlas_lineage for every dataset, and agreement with the integrated clusters
     python -u scripts/IBD_integration_pipeline.py label_map --base "$IBD" --out results/atlas_v2_sample_iter30/label_map \
       --cells results/atlas_v2_sample_iter30/cells_hvg2000_pc25_harmony-sample_k30.csv.gz ;;
+  annotate)
+    # lineage annotation of the integrated clusters (markers + existing labels; fills in Unresolved)
+    python -u scripts/IBD_integration_pipeline.py annotate --base "$IBD" --out results/atlas_v2_sample_iter30/annotate \
+      --cells results/atlas_v2_sample_iter30/cells_hvg2000_pc25_harmony-sample_k30.csv.gz ;;
   markers)
     # GSE266546 dot plots: rows = Fig 1C cell types, columns = marker genes
     python -u scripts/IBD_integration_pipeline.py markers --base "$IBD" --out results/reproduce_GSE266546 \
@@ -86,6 +90,6 @@ case "$MODE" in
     python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1_region \
       --hvg 2000 --batch none dataset donor --neighbors 30 ;;
   *)
-    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot | umap_tune | atlas_sample | atlas_sample_iter30 | replot_atlas | glia_check | label_map | markers)"; exit 1 ;;
+    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot | umap_tune | atlas_sample | atlas_sample_iter30 | replot_atlas | glia_check | label_map | annotate | markers)"; exit 1 ;;
 esac
 echo "Finished: $(date)"

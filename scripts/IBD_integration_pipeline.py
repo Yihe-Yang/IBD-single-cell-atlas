@@ -927,6 +927,133 @@ def mode_label_map(args):
     log("Done. Results in", out)
 
 
+LINEAGE_MARKERS = {          # dot-plot columns; the key is the lineage the markers point to
+    "Epithelial": ["EPCAM", "KRT8", "KRT19", "CDH1"],
+    "Tuft": ["POU2F3", "LRMP", "SH2D6", "TRPM5"],
+    "T/NK": ["CD3E", "CD3D", "NKG7", "GNLY"],
+    "B": ["MS4A1", "CD79A", "CD19"],
+    "Plasma": ["JCHAIN", "MZB1", "IGHA1"],
+    "Myeloid": ["CD68", "C1QA", "LYZ", "CD14"],
+    "Mast": ["TPSAB1", "CPA3", "KIT"],
+    "Stromal": ["COL1A1", "COL3A1", "DCN", "PDGFRA"],
+    "Endothelial": ["PECAM1", "VWF", "CDH5"],
+    "Neural": ["S100B", "PLP1", "CDH19"],
+    "Cycling": ["MKI67", "TOP2A"],
+}
+SCORE_TO_LINEAGE = {"Epithelial": "Epithelial", "Tuft": "Epithelial", "T/NK": "T/NK", "B": "B/Plasma", "Plasma": "B/Plasma",
+                    "Myeloid": "Myeloid", "Mast": "Myeloid", "Stromal": "Stromal", "Endothelial": "Endothelial",
+                    "Neural": "Neural"}
+
+
+def mode_annotate(args):
+    """Lineage annotation of the integrated clusters.
+    Per cluster: majority of the existing labels + canonical marker scores (+ a proliferation check).
+    Cells keep the lineage of their original label. Unresolved cells take the annotation of their cluster
+    (cluster majority share >= --min-share), or, in a mixed cluster, the lineage of their own best marker score.
+    Labelled cells that disagree with their cluster are counted, not changed.
+    Output: cluster table, marker dot plot, annotated cell table and UMAPs."""
+    base, out = Path(args.base), Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    d = pd.read_csv(args.cells, index_col=0, low_memory=False)
+    d["cluster"] = d["cluster"].astype(str)
+    res = d[d.atlas_lineage != "Unresolved"]
+    maj = res.groupby("cluster").atlas_lineage.agg(lambda x: x.value_counts().index[0])
+    share = res.groupby("cluster").atlas_lineage.agg(lambda x: x.value_counts(normalize=True).iloc[0])
+    mixed = set(share.index[share < args.min_share])
+    log("mixed clusters (label majority <", args.min_share, "):", sorted(mixed, key=int))
+    # cells to read: all cells of mixed / small clusters, a sample of the others
+    rng = np.random.default_rng(SEED)
+    pick = []
+    for c, ids in d.groupby("cluster").groups.items():
+        ids = np.asarray(ids)
+        pick += list(ids) if (c in mixed or len(ids) <= args.per_cluster) else list(rng.permutation(ids)[:args.per_cluster])
+    sel = pd.DataFrame({"cell_id": pick})
+    parts = sel.cell_id.str.split("|", n=2, expand=True)
+    sel["dataset"], sel["source_h5ad"], sel["source_row"] = parts[0], parts[1], parts[2].astype(np.int64)
+    sel["cluster"] = d.loc[sel.cell_id, "cluster"].to_numpy()
+    sel["atlas_lineage"] = d.loc[sel.cell_id, "atlas_lineage"].to_numpy()
+    log("reading", len(sel), "cells")
+    a = ad.concat(load_counts(base, sel.drop(columns="cell_id"), gene_maps(base)), join="inner")
+    genes = {k: [g for g in v if g in a.var_names] for k, v in LINEAGE_MARKERS.items()}
+    genes = {k: v for k, v in genes.items() if v}
+    for k, v in genes.items():
+        if k != "Cycling":
+            sc.tl.score_genes(a, v, score_name=f"score_{k}", random_state=SEED)
+    a.obs["cycling_pos"] = np.asarray((a[:, genes.get("Cycling", [])].X > 0).sum(axis=1)).ravel() > 0 if "Cycling" in genes else False
+    score_cols = [f"score_{k}" for k in genes if k != "Cycling"]
+    best = a.obs[score_cols].idxmax(axis=1).str.replace("score_", "", regex=False)
+    a.obs["marker_lineage"] = best.map(SCORE_TO_LINEAGE).fillna(best)
+    a.obs["marker_type"] = best
+    rows = []
+    base_cyc = 100 * a.obs.groupby("cluster", observed=True).cycling_pos.mean().median()
+    cyc_cut = max(args.cycling_pct, 2 * base_cyc)       # well above the typical cluster, not just above a fixed bar
+    log(f"cycling threshold: {cyc_cut:.1f}% MKI67/TOP2A-positive (median cluster {base_cyc:.1f}%)")
+    for c, o in a.obs.groupby("cluster", observed=True):
+        mt = o.marker_type.value_counts(normalize=True)
+        row = {"cluster": c, "n_cells": int((d.cluster == c).sum()), "label_majority": maj.get(c, "Unresolved"),
+               "label_majority_share": round(float(share.get(c, np.nan)), 3),
+               "marker_top": mt.index[0], "marker_top_share": round(float(mt.iloc[0]), 3),
+               "pct_cycling": round(100 * float(o.cycling_pos.mean()), 1),
+               "pct_unresolved_before": round(100 * float((d.loc[d.cluster == c, "atlas_lineage"] == "Unresolved").mean()), 1)}
+        if c in mixed:
+            row["call"] = "Cycling" if row["pct_cycling"] >= cyc_cut else "mixed: per-cell markers"
+        else:
+            row["call"] = maj.get(c, SCORE_TO_LINEAGE.get(mt.index[0], mt.index[0]))
+        row["markers_agree"] = SCORE_TO_LINEAGE.get(row["marker_top"], row["marker_top"]) == row["label_majority"]
+        rows.append(row)
+    ct = pd.DataFrame(rows).set_index("cluster")
+    ct = ct.loc[sorted(ct.index, key=int)]
+    ct.to_csv(out / "cluster_annotation.csv")
+    # per-cell lineage (Shujun 12/02): a cell that has a lineage from its original label keeps it;
+    # an Unresolved cell (lineage or level2 'Unresolved') takes its cluster's annotation, or, in a mixed
+    # cluster, the lineage of its own best marker score. Disagreements are reported, not overwritten.
+    call = ct["call"].to_dict()
+    unres = (d.atlas_lineage == "Unresolved") | (d.get("atlas_level2", pd.Series("", index=d.index)) == "Unresolved")
+    mk = a.obs["marker_lineage"].reindex(d.index)
+    mt = a.obs["marker_type"].reindex(d.index)
+    cl_call = d.cluster.map(call)
+    d["integrated_lineage"] = d["atlas_lineage"]
+    d["integrated_detail"] = d.get("atlas_level2", d["atlas_lineage"])
+    d["annotation_rule"] = "original label"
+    by_cluster = unres & ~cl_call.isin(["mixed: per-cell markers", "Cycling"])
+    d.loc[by_cluster, "integrated_lineage"] = cl_call[by_cluster]
+    d.loc[by_cluster, "integrated_detail"] = cl_call[by_cluster]
+    d.loc[by_cluster, "annotation_rule"] = "Unresolved -> cluster annotation"
+    by_marker = unres & cl_call.isin(["mixed: per-cell markers", "Cycling"])
+    d.loc[by_marker, "integrated_lineage"] = mk[by_marker].fillna("Unresolved")
+    d.loc[by_marker, "integrated_detail"] = mt[by_marker].fillna("Unresolved")
+    d.loc[by_marker, "annotation_rule"] = "Unresolved -> own markers (mixed cluster)"
+    # where a labelled cell disagrees with its (non-mixed) cluster, keep the label but report it
+    lab_ok = ~unres & ~cl_call.isin(["mixed: per-cell markers", "Cycling"])
+    d["disagrees_with_cluster"] = lab_ok & (d.atlas_lineage != cl_call)
+    ct["n_labelled_disagree"] = d[d.disagrees_with_cluster].groupby("cluster").size().reindex(ct.index).fillna(0).astype(int)
+    ct["n_unresolved_filled"] = d[unres].groupby("cluster").size().reindex(ct.index).fillna(0).astype(int)
+    # rename lineages (e.g. Neural -> Glia: 99% of these cells are enteric glia, only 17 are neurons)
+    for pair in args.rename:
+        old_name, new_name = pair.split("=", 1)
+        for col in ["integrated_lineage", "integrated_detail"]:
+            d[col] = d[col].replace(old_name, new_name)
+        ct["call"] = ct["call"].replace(old_name, new_name)
+        call = {k: (new_name if v == old_name else v) for k, v in call.items()}
+    ct.to_csv(out / "cluster_annotation.csv")
+    d.to_csv(out / "cells_annotated.csv.gz")
+    changed = pd.crosstab(d.atlas_lineage, d.integrated_lineage)
+    changed.to_csv(out / "before_vs_after_lineage.csv")
+    # dot plot: clusters ordered by their call
+    a.obs["cluster_call"] = [f"{c} {call[c]}" for c in a.obs.cluster]
+    order = [f"{c} {call[c]}" for c in ct.sort_values(["call"]).index]
+    a.obs["cluster_call"] = pd.Categorical(a.obs.cluster_call, categories=order)
+    sc.pl.dotplot(a, genes, groupby="cluster_call", standard_scale="var", show=False)
+    save_current(out / "dotplot_clusters_lineage_markers.png")
+    # UMAPs
+    g = ad.AnnData(obs=d[["dataset", "atlas_lineage", "integrated_lineage", "cluster"]].astype(str).astype("category"),
+                   obsm={"X_umap": d[["UMAP1", "UMAP2"]].to_numpy()})
+    if "intestinal_region" in d and "tissue" in d:
+        g.obs["location"] = location_from(d)
+    umap_panel(g, ["integrated_lineage", "atlas_lineage", "cluster"] + (["location"] if "location" in g.obs else []),
+               out / "umap_integrated_lineage.png", "Integrated lineage annotation (Harmony on sample)")
+    log("Done. Results in", out)
+
+
 def mode_replot_atlas(args):
     """Redraw the atlas Harmony before/after figure from the saved cells_<run>.csv.gz (no recomputation)."""
     d, out = Path(args.dir), Path(args.out or args.dir)
@@ -1277,6 +1404,14 @@ def main():
     lm.add_argument("--cells", default="", help="optional atlas cells_<run>.csv.gz to check agreement with integrated clusters")
     lm.add_argument("--exclude", nargs="*", default=["GSE125527"])
 
+    an = sub.add_parser("annotate", help="lineage annotation of the integrated clusters (markers + labels)")
+    an.add_argument("--base", required=True); an.add_argument("--out", required=True)
+    an.add_argument("--cells", required=True, help="atlas cells_<run>.csv.gz")
+    an.add_argument("--min-share", type=float, default=0.7, help="label majority below this = mixed cluster")
+    an.add_argument("--cycling-pct", type=float, default=30, help="mixed cluster with >= this % MKI67/TOP2A+ = Cycling")
+    an.add_argument("--per-cluster", type=int, default=1500, help="cells read per large cluster for the markers")
+    an.add_argument("--rename", nargs="*", default=["Neural=Glia"], help="OLD=NEW lineage names in the output")
+
     ra = sub.add_parser("replot_atlas", help="redraw atlas before/after figures from saved cells_*.csv.gz")
     ra.add_argument("--dir", required=True); ra.add_argument("--out", default="")
     ra.add_argument("--label", default="atlas_lineage")
@@ -1326,7 +1461,7 @@ def main():
 
     args = p.parse_args()
     np.random.seed(SEED)
-    {"reproduce": mode_reproduce, "replot": mode_replot, "umap_tune": mode_umap_tune, "markers": mode_markers, "replot_atlas": mode_replot_atlas, "glia_check": mode_glia_check, "label_map": mode_label_map, "genes": mode_genes, "atlas": mode_atlas,
+    {"reproduce": mode_reproduce, "replot": mode_replot, "umap_tune": mode_umap_tune, "markers": mode_markers, "replot_atlas": mode_replot_atlas, "glia_check": mode_glia_check, "label_map": mode_label_map, "annotate": mode_annotate, "genes": mode_genes, "atlas": mode_atlas,
      "perdataset": mode_perdataset}[args.mode](args)
 
 
