@@ -70,6 +70,19 @@ case "$MODE" in
     # lineage annotation of the integrated clusters (markers + existing labels; fills in Unresolved)
     python -u scripts/IBD_integration_pipeline.py annotate --base "$IBD" --out results/atlas_v2_sample_iter30/annotate \
       --cells results/atlas_v2_sample_iter30/cells_hvg2000_pc25_harmony-sample_k30.csv.gz ;;
+  stromal_check)
+    # fibroblast / pericyte / smooth-muscle markers in the stromal blocks (about 10 min)
+    python -u scripts/IBD_integration_pipeline.py stromal_check --base "$IBD" --out results/atlas_v2_sample_iter30/stromal_check \
+      --cells results/atlas_v2_sample_iter30/annotate/cells_annotated.csv.gz ;;
+  lowq_check)
+    # is cluster 3 low quality / doublets? QC and multi-lineage markers vs every other cluster (about 15 min)
+    python -u scripts/IBD_integration_pipeline.py lowq_check --base "$IBD" --out results/atlas_v2_sample_iter30/lowq_check \
+      --cells results/atlas_v2_sample_iter30/annotate/cells_annotated.csv.gz --clusters 3 ;;
+  meta_umap)
+    # UMAPs coloured by disease group, sex, age and anti-TNF timepoint / response (a minute)
+    python -u scripts/IBD_integration_pipeline.py meta_umap --out results/atlas_v2_sample_iter30/meta_umap \
+      --cells results/atlas_v2_sample_iter30/annotate/cells_annotated.csv.gz \
+      --metadata metadata/IBD_Sample_Metadata_Master_v11_draft.csv ;;
   markers)
     # GSE266546 dot plots: rows = Fig 1C cell types, columns = marker genes
     python -u scripts/IBD_integration_pipeline.py markers --base "$IBD" --out results/reproduce_GSE266546 \
@@ -90,6 +103,6 @@ case "$MODE" in
     python -u scripts/IBD_integration_pipeline.py atlas --base "$IBD" --out results/atlas_v1_region \
       --hvg 2000 --batch none dataset donor --neighbors 30 ;;
   *)
-    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot | umap_tune | atlas_sample | atlas_sample_iter30 | replot_atlas | glia_check | label_map | annotate | markers)"; exit 1 ;;
+    echo "Unknown mode: $MODE (use reproduce | subcluster | genes | perdataset | atlas | atlas_region | replot | umap_tune | atlas_sample | atlas_sample_iter30 | replot_atlas | glia_check | label_map | annotate | stromal_check | lowq_check | meta_umap | markers)"; exit 1 ;;
 esac
 echo "Finished: $(date)"

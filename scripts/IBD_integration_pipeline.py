@@ -1054,6 +1054,205 @@ def mode_annotate(args):
     log("Done. Results in", out)
 
 
+def _read_selected(base, groups):
+    """groups: {group name: [atlas cell ids]} -> AnnData (lognorm, HGNC symbols) with obs['check_group'] and QC."""
+    rows = [(cid, g) for g, ids in groups.items() for cid in ids]
+    sel = pd.DataFrame(rows, columns=["cell_id", "check_group"]).drop_duplicates("cell_id")
+    parts = sel.cell_id.str.split("|", n=2, expand=True)
+    sel["dataset"], sel["source_h5ad"], sel["source_row"] = parts[0], parts[1], parts[2].astype(np.int64)
+    for g, n in sel.check_group.value_counts().items():
+        log(f"{g}: {n} cells")
+    a = ad.concat(load_counts(base, sel.drop(columns="cell_id"), gene_maps(base)), join="inner")
+    a.obs["check_group"] = pd.Categorical(a.obs["check_group"], categories=[g for g in groups if g in set(a.obs.check_group)])
+    return a
+
+
+def _pct_table(a, genes, path):
+    flat = list(dict.fromkeys(x for v in genes.values() for x in v))
+    x = a[:, flat].X
+    x = x.toarray() if sp.issparse(x) else np.asarray(x)
+    tab = pd.DataFrame(x > 0, columns=flat, index=a.obs_names).groupby(a.obs.check_group.values, observed=True).mean() * 100
+    tab.insert(0, "n_cells", a.obs.check_group.value_counts().reindex(tab.index).to_numpy())
+    tab.round(1).to_csv(path)
+
+
+STROMAL_CHECK_GENES = {
+    "Fibroblast": ["COL1A1", "COL3A1", "DCN", "PDGFRA", "C3"],
+    "Pericyte": ["RGS5", "NOTCH3", "PDGFRB", "MCAM"],
+    "Smooth muscle": ["ACTA2", "MYH11", "DES", "CNN1"],
+    "Endothelial": ["PECAM1", "VWF", "CDH5"],
+}
+
+
+def mode_stromal_check(args):
+    """Fibroblast / pericyte / smooth-muscle markers for the stromal blocks of the integrated UMAP,
+    including the pericytes that sit inside the endothelial cluster (real pericytes or doublets?)."""
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    d = pd.read_csv(args.cells, index_col=0, low_memory=False)
+    d["cluster"] = d["cluster"].astype(str)
+    lin = d[args.lineage_col] if args.lineage_col in d else d["atlas_lineage"]
+    rng = np.random.default_rng(SEED)
+    def pick(mask, n=600):
+        ids = d.index[mask].to_numpy()
+        return list(rng.permutation(ids)[:n]) if len(ids) > n else list(ids)
+    st = lin == "Stromal"
+    main = st.groupby(d.cluster).sum().sort_values(ascending=False)
+    groups = {}
+    for c in main.index[:3]:
+        for l2 in ["Fibroblast", "Pericyte", "Smooth muscle cell", "Myofibroblast"]:
+            m = st & (d.cluster == c) & (d.atlas_level2 == l2)
+            if m.sum() >= 20:
+                groups[f"cluster {c}: {l2}"] = pick(m)
+    endo_cl = d.loc[lin == "Endothelial", "cluster"].value_counts().index[0]
+    groups[f"cluster {endo_cl}: endothelial (reference)"] = pick((lin == "Endothelial") & (d.cluster == endo_cl), 400)
+    a = _read_selected(Path(args.base), groups)
+    genes = {k: [g for g in v if g in a.var_names] for k, v in STROMAL_CHECK_GENES.items()}
+    genes = {k: v for k, v in genes.items() if v}
+    sc.pl.dotplot(a, genes, groupby="check_group", standard_scale="var", show=False)
+    save_current(out / "dotplot_stromal_check.png")
+    _pct_table(a, genes, out / "stromal_check_percent_expressing.csv")
+    log("Done. Results in", out)
+
+
+LOWQ_LINEAGES = {
+    "Epithelial": ["EPCAM", "KRT8"], "T/NK": ["CD3E", "CD3D", "NKG7"], "B": ["MS4A1", "CD79A"],
+    "Plasma": ["JCHAIN", "MZB1"], "Myeloid": ["C1QA", "LYZ", "CD68"], "Stromal": ["COL1A1", "DCN"],
+    "Endothelial": ["PECAM1", "VWF"],
+}
+
+
+def mode_lowq_check(args):
+    """Is a cluster low quality or doublets? Compare its QC (genes, counts, % mito) and how many cells
+    express markers of two or more lineages at once, against every other cluster."""
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    d = pd.read_csv(args.cells, index_col=0, low_memory=False)
+    d["cluster"] = d["cluster"].astype(str)
+    rng = np.random.default_rng(SEED)
+    groups = {}
+    for c, ids in d.groupby("cluster").groups.items():
+        ids = np.asarray(ids)
+        n = len(ids) if c in args.clusters else args.per_cluster
+        groups[f"cluster {c}" + (" (checked)" if c in args.clusters else "")] = list(rng.permutation(ids)[:n])
+    groups = dict(sorted(groups.items(), key=lambda kv: (0 if "(checked)" in kv[0] else 1, int(kv[0].split()[1]))))
+    a = _read_selected(Path(args.base), groups)
+    pos = {}
+    for k, v in LOWQ_LINEAGES.items():
+        v = [g for g in v if g in a.var_names]
+        if v:
+            x = a[:, v].X
+            pos[k] = np.asarray((x > 0).sum(axis=1)).ravel() >= max(1, len(v) - 1)   # most of the markers
+    P_ = pd.DataFrame(pos, index=a.obs_names)
+    if {"B", "Plasma"} <= set(P_):
+        P_["B/Plasma"] = P_.pop("B") | P_.pop("Plasma")
+    a.obs["n_lineages"] = P_.sum(axis=1).to_numpy()
+    o = a.obs
+    tab = o.groupby("check_group", observed=True).agg(
+        n_cells=("n_lineages", "size"), median_genes=("n_genes_by_counts", "median"),
+        median_counts=("total_counts", "median"), median_pct_mt=("pct_counts_mt", "median"),
+        pct_no_lineage=("n_lineages", lambda v: 100 * (v == 0).mean()),
+        pct_two_plus_lineages=("n_lineages", lambda v: 100 * (v >= 2).mean()))
+    tab.round(1).to_csv(out / "lowq_check_by_cluster.csv")
+    sc.pl.violin(a, ["n_genes_by_counts", "total_counts", "pct_counts_mt"], groupby="check_group",
+                 rotation=90, jitter=False, multi_panel=True, show=False)
+    save_current(out / "violin_qc_by_cluster.png")
+    flagged = d.index[d.cluster.isin(args.clusters)]
+    pd.Series(flagged, name="cell_id").to_csv(out / "cells_in_checked_clusters.csv", index=False)
+    log("Done. Results in", out)
+
+
+DISEASE_GROUP = {"CD": "CD", "UC": "UC", "non-IBD control": "Control", "Healthy": "Control", "CPI control": "Control",
+                 "CPI-colitis": "Other colitis", "Microscopic colitis": "Other colitis", "Infectious colitis": "Other colitis"}
+META_COLORS = {
+    "disease_group": {"CD": "#e41a1c", "UC": "#377eb8", "Control": "#4daf4a", "Other colitis": "#984ea3"},
+    "sex": {"F": "#e377c2", "M": "#1f77b4"},
+    "age_group": {"<30": "#fdd49e", "30-49": "#fc8d59", ">=50": "#b30000"},
+    "anti_TNF_timepoint": {"Baseline": "#ff7f0e", "Follow-up": "#9467bd"},
+    "anti_TNF_response": {"Remission": "#2ca02c", "Non-remission": "#d62728"},
+}
+
+
+def mode_meta_umap(args):
+    """UMAPs coloured by sample metadata: disease (CD / UC / control / other colitis), sex, age and, for the
+    anti-TNF cohort, timepoint and response. Cells without the information are grey and drawn underneath."""
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    d = pd.read_csv(args.cells, index_col=0, low_memory=False)
+    m = pd.read_csv(args.metadata, low_memory=False).drop_duplicates("sample_uid").set_index("sample_uid")
+    clean = lambda v: v.astype(str).where(~v.astype(str).isin(["unknown", "nan", "Not applicable", "NA", ""]))
+    d["disease_group"] = d["disease"].map(DISEASE_GROUP)
+    d["sex"] = clean(d.sample_uid.map(m["gender"])) if "gender" in m else np.nan
+    d["age"] = pd.to_numeric(d.sample_uid.map(m["age"]), errors="coerce") if "age" in m else np.nan
+    d["age_group"] = pd.cut(d["age"], [0, 30, 50, 200], right=False, labels=["<30", "30-49", ">=50"]).astype(object)
+    if "timepoint" in m and "response" in m:
+        d["anti_TNF_timepoint"] = clean(d.sample_uid.map(m["timepoint"]))
+        d["anti_TNF_response"] = clean(d.sample_uid.map(m["response"]))
+    cols = [c for c in ["disease_group", "sex", "age", "age_group", "anti_TNF_timepoint", "anti_TNF_response"] if c in d]
+    lin = "integrated_lineage" if "integrated_lineage" in d else "atlas_lineage"
+    rows = []
+    for c in cols:
+        known = d[c].notna()
+        rows.append({"field": c, "n_cells_with_value": int(known.sum()), "pct_cells": round(100 * known.mean(), 1),
+                     "datasets_with_value": ", ".join(sorted(d.loc[known, "dataset"].unique()))})
+    pd.DataFrame(rows).to_csv(out / "metadata_coverage.csv", index=False)
+    pd.crosstab(d[lin], d["disease_group"].fillna("NA")).to_csv(out / "cells_by_lineage_and_disease.csv")
+    xy = d[["UMAP1", "UMAP2"]].to_numpy()
+    panels = [lin] + cols
+    ncol = 3; nrow = int(np.ceil(len(panels) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(8 * ncol, 7 * nrow), squeeze=False)
+    for ax in axes.ravel()[len(panels):]:
+        ax.axis("off")
+    size = max(120000 / len(d), 0.5)
+    for ax, c in zip(axes.ravel(), panels):
+        v = d[c]
+        known = v.notna().to_numpy()
+        ax.scatter(xy[~known, 0], xy[~known, 1], s=size, c="#e0e0e0", linewidths=0, rasterized=True)
+        if c == "age":
+            sc_ = ax.scatter(xy[known, 0], xy[known, 1], s=size, c=v[known].astype(float), cmap="viridis",
+                             linewidths=0, rasterized=True)
+            fig.colorbar(sc_, ax=ax, fraction=0.03, label="age (years)")
+        else:
+            cats = list(META_COLORS.get(c, {}).keys()) or sorted(v[known].astype(str).unique())
+            cats = [k for k in cats if k in set(v[known].astype(str))]
+            pal = META_COLORS.get(c, {})
+            fallback = many_colors(len(cats)) if len(cats) > 10 else [matplotlib.colors.to_hex(plt.cm.tab10(i)) for i in range(len(cats))]
+            idx = np.flatnonzero(known)
+            idx = idx[np.random.default_rng(SEED).permutation(len(idx))]           # no category always on top
+            vv = v.astype(str).to_numpy()
+            colors = {k: pal.get(k, fallback[i]) for i, k in enumerate(cats)}
+            ax.scatter(xy[idx, 0], xy[idx, 1], s=size, c=[colors.get(vv[i], "#999999") for i in idx],
+                       linewidths=0, rasterized=True)
+            for k in cats:
+                n = int((vv[known] == k).sum())
+                ax.scatter([], [], c=colors[k], s=30, label=f"{k} ({n:,})")
+            ax.legend(loc="center left", bbox_to_anchor=(1, 0.5), frameon=False, fontsize=8)
+        pct = 100 * known.mean()
+        ax.set_title(f"{c}" + ("" if c == lin else f"  ({pct:.0f}% of cells have a value; grey = not available)"), fontsize=10)
+        ax.set_xticks([]); ax.set_yticks([]); [sp_.set_visible(False) for sp_ in ax.spines.values()]
+    fig.suptitle("Integrated atlas (Harmony on sample): UMAP coloured by sample metadata", fontsize=13, y=1.02)
+    fig.tight_layout(); fig.savefig(out / "umap_by_metadata.png", dpi=150, bbox_inches="tight")
+    (out / "panels").mkdir(exist_ok=True)
+    for ax, c in zip(axes.ravel(), panels):           # one PNG per panel, for slides
+        ext = ax.get_tightbbox(fig.canvas.get_renderer()).transformed(fig.dpi_scale_trans.inverted())
+        for cb in fig.axes:                               # include a colourbar that belongs to this panel
+            if cb is not ax and cb.get_label() == "<colorbar>" and ax.get_position().x1 < cb.get_position().x0 < ax.get_position().x1 + 0.1 \
+                    and abs(cb.get_position().y0 - ax.get_position().y0) < 0.2:
+                ext = matplotlib.transforms.Bbox.union([ext, cb.get_tightbbox(fig.canvas.get_renderer()).transformed(fig.dpi_scale_trans.inverted())])
+        fig.savefig(out / "panels" / f"umap_{c}.png", dpi=150, bbox_inches=ext.expanded(1.02, 1.04))
+    plt.close(fig)
+    log("Done. Results in", out)
+
+
+def save_single_umaps(g, cols, prefix, title_prefix=""):
+    """One PNG per colouring (same colours as the multi-panel figures), for slides."""
+    set_fig1c_colors(g); set_many_colors(g, cols); set_location_colors(g)
+    for col in cols:
+        k = g.obs[col].nunique()
+        fig, ax = plt.subplots(figsize=(7.5, 6))
+        sc.pl.umap(g, color=col, ax=ax, show=False, frameon=False, size=max(120000 / g.n_obs, 0.5),
+                   legend_loc=None if k > 80 else "right margin", legend_fontsize=8,
+                   title=f"{title_prefix}{col} ({k})")
+        fig.savefig(f"{prefix}_{col}.png", dpi=150, bbox_inches="tight"); plt.close(fig)
+
+
 def mode_replot_atlas(args):
     """Redraw the atlas Harmony before/after figure from the saved cells_<run>.csv.gz (no recomputation)."""
     d, out = Path(args.dir), Path(args.out or args.dir)
@@ -1076,6 +1275,10 @@ def mode_replot_atlas(args):
             name = f1.name.replace("cells_", "").replace(".csv.gz", "")
             umap_before_after(gs[0], gs[1], cols, out / f"umap_before_after_{name}.png",
                               ["PCA only (no Harmony)", f"Harmony on {batch}"])
+            if args.single_panels:
+                (out / "panels").mkdir(exist_ok=True)
+                save_single_umaps(gs[0], cols, str(out / "panels" / "before"), "no Harmony: ")
+                save_single_umaps(gs[1], cols, str(out / "panels" / f"after_{batch}"), f"Harmony on {batch}: ")
             log("wrote", f"umap_before_after_{name}.png")
 
 
@@ -1412,9 +1615,25 @@ def main():
     an.add_argument("--per-cluster", type=int, default=1500, help="cells read per large cluster for the markers")
     an.add_argument("--rename", nargs="*", default=["Neural=Glia"], help="OLD=NEW lineage names in the output")
 
+    stc = sub.add_parser("stromal_check", help="fibroblast / pericyte / smooth-muscle markers in the stromal blocks")
+    stc.add_argument("--base", required=True); stc.add_argument("--out", required=True)
+    stc.add_argument("--cells", required=True, help="annotate/cells_annotated.csv.gz (or an atlas cells table)")
+    stc.add_argument("--lineage-col", default="integrated_lineage")
+
+    lq = sub.add_parser("lowq_check", help="QC and multi-lineage marker check of suspicious clusters")
+    lq.add_argument("--base", required=True); lq.add_argument("--out", required=True)
+    lq.add_argument("--cells", required=True)
+    lq.add_argument("--clusters", nargs="+", default=["3"], help="cluster(s) to check")
+    lq.add_argument("--per-cluster", type=int, default=400)
+
+    mu = sub.add_parser("meta_umap", help="UMAPs coloured by disease group, sex, age and anti-TNF metadata")
+    mu.add_argument("--out", required=True); mu.add_argument("--cells", required=True)
+    mu.add_argument("--metadata", required=True, help="IBD_Sample_Metadata_Master_*.csv (one row per sample_uid)")
+
     ra = sub.add_parser("replot_atlas", help="redraw atlas before/after figures from saved cells_*.csv.gz")
     ra.add_argument("--dir", required=True); ra.add_argument("--out", default="")
     ra.add_argument("--label", default="atlas_lineage")
+    ra.add_argument("--single-panels", action="store_true", help="also save one PNG per colouring")
 
     mk = sub.add_parser("markers", help="GSE266546 marker dot plots at the Fig 1C level")
     mk.add_argument("--base", required=True); mk.add_argument("--out", required=True)
@@ -1461,7 +1680,7 @@ def main():
 
     args = p.parse_args()
     np.random.seed(SEED)
-    {"reproduce": mode_reproduce, "replot": mode_replot, "umap_tune": mode_umap_tune, "markers": mode_markers, "replot_atlas": mode_replot_atlas, "glia_check": mode_glia_check, "label_map": mode_label_map, "annotate": mode_annotate, "genes": mode_genes, "atlas": mode_atlas,
+    {"reproduce": mode_reproduce, "replot": mode_replot, "umap_tune": mode_umap_tune, "markers": mode_markers, "replot_atlas": mode_replot_atlas, "glia_check": mode_glia_check, "label_map": mode_label_map, "annotate": mode_annotate, "stromal_check": mode_stromal_check, "lowq_check": mode_lowq_check, "meta_umap": mode_meta_umap, "genes": mode_genes, "atlas": mode_atlas,
      "perdataset": mode_perdataset}[args.mode](args)
 
 
